@@ -7,7 +7,7 @@ Exposed to the internet via ngrok HTTPS tunnel.
 
 HOW TO START (two Terminal tabs):
   Tab 1:  ngrok http 8019
-  Tab 2:  cd fetch_photos/server && python3 server.py
+  Tab 2:  cd esp32-android-media-backup/server && python3 server.py
 
 Configuration (environment variables):
   UPLOAD_TOKEN   Required auth token that the Android client must send in the

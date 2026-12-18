@@ -72,7 +72,7 @@ When triggered from the web dashboard (or by pressing the ESP32 button), the ESP
                │
   ┌────────────┴────────────┐
   │   ESP32 (WiFi + BLE)    │  polls /api/poll every 2 s
-  │   fetch_photos.ino      │
+  │   media_backup.ino      │
   └────────────┬────────────┘
                │  Bluetooth HID (keystrokes)
                ▼
@@ -109,7 +109,7 @@ When triggered from the web dashboard (or by pressing the ESP32 button), the ESP
 
 ```
 esp32-android-media-backup/
-├── fetch_photos.ino          ← ESP32 firmware (BLE HID + WiFi polling)
+├── media_backup.ino          ← ESP32 firmware (BLE HID + WiFi polling)
 ├── README.md
 ├── LICENSE
 ├── .gitignore
@@ -262,7 +262,7 @@ Open the dashboard: **http://localhost:8019/dashboard**
 
 **Step 11 — Edit firmware credentials**
 
-Open `fetch_photos.ino` and update the top section:
+Open `media_backup.ino` and update the top section:
 
 ```cpp
 #define WAN_SERVER_URL  "https://xxxx.ngrok-free.app"  // ← your ngrok URL (Step 8)

@@ -3,7 +3,7 @@ REM ─────────────────────────�
 REM start.bat — Windows launcher for the Android Media Backup server
 REM
 REM Usage:  Double-click start.bat  OR  run from cmd / PowerShell:
-REM             cd fetch_photos\server
+REM             cd esp32-android-media-backup\server
 REM             start.bat
 REM
 REM What it does:

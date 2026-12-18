@@ -7,8 +7,8 @@ Python backup client discovers media → user approves → files transfer via
 ngrok HTTPS tunnel → macOS server validates + stores with SHA-256 verification.
 
 ```
-fetch_photos/
-├── fetch_photos.ino                        ← Flash to ESP32
+esp32-android-media-backup/
+├── media_backup.ino                        ← Flash to ESP32
 └── server/
     ├── server.py                           ← Run on macOS  (port 8019)
     ├── requirements.txt
@@ -35,7 +35,7 @@ fetch_photos/
 ## Step 1 — macOS: Install dependencies
 
 ```bash
-cd /path/to/fetch_photos/server
+cd /path/to/esp32-android-media-backup/server
 pip3 install flask
 ```
 
@@ -76,7 +76,7 @@ Copy the `https://xxxx.ngrok-free.app` URL printed by ngrok.
 
 ```bash
 # Tab 2
-cd fetch_photos/server
+cd esp32-android-media-backup/server
 python3 server.py
 ```
 
@@ -86,7 +86,7 @@ The server prints the detected ngrok URL. Confirm it matches Tab 1.
 
 ## Step 5 — ESP32: Flash firmware
 
-1. Open `fetch_photos.ino` in Arduino IDE.
+1. Open `media_backup.ino` in Arduino IDE.
 2. Replace `WAN_SERVER_URL`:
    ```cpp
    #define WAN_SERVER_URL "https://xxxx.ngrok-free.app"
@@ -156,7 +156,7 @@ python3 ~/media_backup.py https://xxxx.ngrok-free.app
 
 All files are saved to:
 ```
-fetch_photos/server/Android_Media_Backup/
+esp32-android-media-backup/server/Android_Media_Backup/
 ```
 
 ---
@@ -169,7 +169,7 @@ contains one line per file: `<sha256>  <stored_filename>`
 Verify all received files from macOS Terminal:
 
 ```bash
-cd fetch_photos/server/Android_Media_Backup
+cd esp32-android-media-backup/server/Android_Media_Backup
 
 # Verify every file against the manifest
 while IFS='  ' read -r hash fname; do
