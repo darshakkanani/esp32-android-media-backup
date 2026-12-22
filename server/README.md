@@ -16,7 +16,6 @@
 | **Comms Data (GPIO 18)** | `CONTACTS`, `SMS`, `CALL_LOGS` | `termux-contact-list`, `termux-sms-list`, `termux-call-log` | JSON + VCF |
 | **Device & Alarms (GPIO 4)** | `DEVICE_INFO`, `ALARMS_CLOCK` | `getprop`, `df`, `termux-battery-status`, `settings list` | JSON |
 | **Apps & APKs (GPIO 33)** | `APPS`, `APKS` | `pm list packages -3`, `pm path` | JSON + `.apk` |
-| **Storage & Maps (GPIO 5)** | `SD_CARD`, `OFFLINE_MAPS` | `/storage/*-*`, `/sdcard/Maps`, `/sdcard/osmand` | original files |
 | **Media Recovery (GPIO 13)** | `RECOVERY` | `.trashed-*`, `.Trash*`, `.thumbnails`, `.Statuses` | original files |
 
 **Files SHA-256 verified** at upload — server rejects any corrupted transfer.  
@@ -27,7 +26,7 @@
 ## Project structure
 
 ```
-Android/
+Android V5/
 ├── README.md
 ├── LICENSE
 ├── .gitignore
@@ -38,38 +37,41 @@ Android/
 │   ├── backup.sh                     ← Runs in Termux (--menu, --only, or individual flags)
 │   └── apk/                          ← Termux APK/XAPK installers
 ├── server/
-│   ├── server.py                     ← Run on Mac (port 8019)
+│   ├── server.py                     ← Multi-user Flask receiver + auth + /viewer (port 8019)
 │   ├── requirements.txt              ← flask
 │   ├── start.sh                      ← One-command launcher
-│   └── .env                          ← Optional (UPLOAD_TOKEN)
-└── backups/                          ← All received backups (one folder per type)
-    ├── alarms_clock/
-    ├── apks/
-    ├── apps/
-    ├── archives/
-    ├── audio/
-    ├── call_logs/
-    ├── camera_dcim/
-    ├── contacts/
-    ├── device_info/
-    ├── documents/
-    ├── downloads/
-    ├── ebooks/
-    ├── offline_maps/
-    ├── other/
-    ├── pictures/
-    ├── recovery/
-    │   ├── photos/
-    │   └── videos/
-    ├── reports/                      ← sha256_manifest.txt, acquisition_report.csv, transfer.log
-    ├── ringtones/
-    ├── screenshots/
-    ├── sd_card/
-    ├── sms/
-    ├── telegram/
-    ├── videos/
-    ├── wallpapers/
-    └── whatsapp/
+│   ├── users.json                    ← Auto-created user accounts & personal backup tokens
+│   └── .env                          ← Optional legacy UPLOAD_TOKEN / SECRET_KEY
+└── backups/
+    ├── reports/
+    │   └── transfer.log
+    └── users/
+        └── <user_id>/                ← Isolated per-user backups (created on demand)
+            ├── alarms_clock/
+            ├── apks/
+            ├── apps/
+            ├── archives/
+            ├── audio/
+            ├── call_logs/
+            ├── camera_dcim/
+            ├── contacts/
+            ├── device_info/
+            ├── documents/
+            ├── downloads/
+            ├── ebooks/
+            ├── other/
+            ├── pictures/
+            ├── recovery/
+            │   ├── photos/
+            │   └── videos/
+            ├── reports/              ← sha256_manifest.txt, acquisition_report.csv, .json
+            ├── ringtones/
+            ├── screenshots/
+            ├── sms/
+            ├── telegram/
+            ├── videos/
+            ├── wallpapers/
+            └── whatsapp/
 ```
 
 ---
@@ -83,15 +85,7 @@ brew install ngrok/ngrok/ngrok
 # or download from https://ngrok.com/download
 ```
 
-### Step 2 — Mac: Create auth token (optional but recommended)
-
-```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
-# copy the output, then:
-echo 'UPLOAD_TOKEN=paste_token_here' > server/.env
-```
-
-### Step 3 — Mac: Start the server
+### Step 2 — Mac: Start the server & create your account
 
 ```bash
 cd server
@@ -99,7 +93,9 @@ cd server
 # Opens venv, installs flask, starts server on port 8019
 ```
 
-### Step 4 — Mac: Start ngrok tunnel (new terminal tab)
+Open `http://localhost:8019/signup` (or your ngrok URL) to create an account and copy your personal `BACKUP_TOKEN`.
+
+### Step 3 — Mac: Start ngrok tunnel (new terminal tab)
 
 ```bash
 ngrok http 8019
@@ -107,19 +103,14 @@ ngrok http 8019
 
 Copy the `https://xxxx.ngrok-free.app` URL.
 
-### Step 5 — ESP32: Update the URL and flash
+### Step 4 — ESP32: Update the URL & Token and flash
 
 Open `firmware/esp32_backup_trigger/esp32_backup_trigger.ino` in Arduino IDE.  
-Change this line:
+Set your ngrok URL and personal account token:
 
 ```cpp
 #define WAN_SERVER_URL "https://xxxx.ngrok-free.app"
-```
-
-If you set an auth token:
-
-```cpp
-#define BACKUP_TOKEN "paste_token_here"
+#define BACKUP_TOKEN   "your_personal_token_from_dashboard"
 ```
 
 Flash to ESP32 (Board: ESP32 Dev Module, 115200 baud).  

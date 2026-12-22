@@ -85,8 +85,6 @@ Individual data type options:
   --ringtones        Ringtones & notification sounds
   --archives         Archive files (.zip, .tar, .7z, .rar)
   --ebooks           E-books (.epub, .mobi, .azw3, .pdf in Books)
-  --sd-card          External SD card (if mounted under /storage)
-  --offline-maps     Offline maps (/sdcard/Maps, OsmAnd, Maps)
   --recovery         Recover deleted/trashed/cached photos & videos
 
 Examples:
@@ -120,11 +118,9 @@ run_menu() {
   echo "  18) RINGTONES       - Ringtones & notification sounds"
   echo "  19) ARCHIVES        - Archive files (.zip, .tar, .7z, .rar)"
   echo "  20) EBOOKS          - E-books (.epub, .mobi, .azw3)"
-  echo "  21) SD_CARD         - External SD card (if mounted)"
-  echo "  22) OFFLINE_MAPS    - Offline maps"
-  echo "  23) RECOVERY        - Photo & video recovery (.trashed, .thumbnails, .Statuses)"
-  echo "  24) MEDIA           - Group: all media & files"
-  echo "  25) DATA            - Group: personal data & system info"
+  echo "  21) RECOVERY        - Photo & video recovery (.trashed, .thumbnails, .Statuses)"
+  echo "  22) MEDIA           - Group: all media & files"
+  echo "  23) DATA            - Group: personal data & system info"
   echo ""
   printf "Choice [0]: "
   local choice
@@ -154,11 +150,9 @@ run_menu() {
       18) picked+=("RINGTONES") ;;
       19) picked+=("ARCHIVES") ;;
       20) picked+=("EBOOKS") ;;
-      21) picked+=("SD_CARD") ;;
-      22) picked+=("OFFLINE_MAPS") ;;
-      23) picked+=("RECOVERY") ;;
-      24) picked+=("MEDIA") ;;
-      25) picked+=("DATA") ;;
+      21) picked+=("RECOVERY") ;;
+      22) picked+=("MEDIA") ;;
+      23) picked+=("DATA") ;;
       *)  echo "Unknown option: $tok" >&2; exit 1 ;;
     esac
   done
@@ -202,7 +196,7 @@ err()   { echo -e "${RED}[ERR]${NC} $*"; }
 title() { echo -e "\n${BOLD}${CYAN}══════ $* ══════${NC}"; }
 
 # ── Counters ──────────────────────────────────────────────────────────────────
-TOTAL_OK=0; TOTAL_FAIL=0; TOTAL_SKIP=0
+TOTAL_OK=0; TOTAL_FAIL=0; TOTAL_SKIP=0; TOTAL_RECORDS=0
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 UPLOAD_URL="${SERVER}/upload"
@@ -245,8 +239,8 @@ upload_file() {
     --connect-timeout 15 \
     --max-time 600 \
     "$UPLOAD_URL" 2>&1)
-  if echo "$resp" | grep -q '"ok":true'; then
-    if echo "$resp" | grep -q '"duplicate":true'; then
+  if echo "$resp" | grep -q '"ok": *true'; then
+    if echo "$resp" | grep -q '"duplicate": *true'; then
       TOTAL_SKIP=$((TOTAL_SKIP+1))
     else
       TOTAL_OK=$((TOTAL_OK+1))
@@ -292,7 +286,7 @@ upload_json() {
   [ -z "$data" ] || [ "$data" = "null" ] || [ "$data" = "[]" ] && {
     warn "$cat: nothing to upload (empty)"; return; }
   local tmpfile resp
-  tmpfile=$(mktemp) || { err "$cat JSON upload failed: mktemp failed"; return; }
+  tmpfile=$(mktemp) || { err "$cat JSON upload failed: mktemp failed"; TOTAL_FAIL=$((TOTAL_FAIL+1)); return; }
   printf '{"category":"%s","data":%s}' "$cat" "$data" > "$tmpfile"
   resp=$(curl -s -L \
     -H "Content-Type: application/json" \
@@ -303,11 +297,14 @@ upload_json() {
     --max-time 120 \
     "$JSON_URL" 2>&1)
   rm -f "$tmpfile"
-  if echo "$resp" | grep -q '"ok":true'; then
+  if echo "$resp" | grep -q '"ok": *true'; then
     local cnt
-    cnt=$(echo "$resp" | grep -o '"count":[0-9]*' | grep -o '[0-9]*')
+    cnt=$(echo "$resp" | grep -o '"count": *[0-9]*' | grep -o '[0-9]*')
+    TOTAL_OK=$((TOTAL_OK+1))
+    TOTAL_RECORDS=$((TOTAL_RECORDS + ${cnt:-0}))
     ok "$cat → ${cnt:-?} records"
   else
+    TOTAL_FAIL=$((TOTAL_FAIL+1))
     err "$cat JSON upload failed: $resp"
   fi
 }
@@ -350,29 +347,76 @@ fi
 # =============================================================================
 if should_run DEVICE_INFO MEDIA DATA; then
   title "Device Info"
+  log "Collecting full device hardware, OS, memory, storage & battery info…"
 
-  # Build device info JSON by evaluating each getprop separately
-  MFR=$(getprop ro.product.manufacturer 2>/dev/null | tr -d '"')
-  MDL=$(getprop ro.product.model 2>/dev/null | tr -d '"')
-  BRD=$(getprop ro.product.brand 2>/dev/null | tr -d '"')
-  AOS=$(getprop ro.build.version.release 2>/dev/null | tr -d '"')
-  API=$(getprop ro.build.version.sdk 2>/dev/null | tr -d '"')
-  FPR=$(getprop ro.build.fingerprint 2>/dev/null | tr -d '"')
-  CPU=$(getprop ro.product.cpu.abi 2>/dev/null | tr -d '"')
-  SCH=$(getprop ro.build.version.security_patch 2>/dev/null | tr -d '"')
-  HRD=$(getprop ro.hardware 2>/dev/null | tr -d '"')
-  BRD_ID=$(getprop ro.product.board 2>/dev/null | tr -d '"')
-  KRN=$(uname -r 2>/dev/null | tr -d '"')
-  RAM=$(awk '/MemTotal/{printf "%.1f GB", $2/1048576}' /proc/meminfo 2>/dev/null || echo "")
-  SDF=$(df -h /sdcard 2>/dev/null | tail -1 | tr -s ' ' | tr -d '"')
-  BAT=$(dumpsys battery 2>/dev/null | grep -E 'level|status|temperature' | head -5 | tr '\n' ';' | tr -d '"' || true)
-  if [ -z "$BAT" ] && command -v termux-battery-status &>/dev/null; then
-    BAT=$(termux-battery-status 2>/dev/null | tr -d '\n' | sed 's/  */ /g' | tr -d '"' || true)
+  _gp() { getprop "$1" 2>/dev/null | tr -d '\r\n"'; }
+  _je() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'; }
+
+  MFR=$(_gp ro.product.manufacturer)
+  BRD=$(_gp ro.product.brand)
+  MDL=$(_gp ro.product.model)
+  DEV=$(_gp ro.product.device)
+  HRD=$(_gp ro.hardware)
+  BOARD=$(_gp ro.product.board)
+  SOC_MFR=$(_gp ro.soc.manufacturer)
+  SOC_MDL=$(_gp ro.soc.model)
+  CPU_ABI=$(_gp ro.product.cpu.abi)
+  CPU_LIST=$(_gp ro.product.cpu.abilist)
+  CPU_CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo "")
+  CPU_ARCH=$(uname -m 2>/dev/null || echo "")
+
+  AOS=$(_gp ro.build.version.release)
+  API=$(_gp ro.build.version.sdk)
+  SCH=$(_gp ro.build.version.security_patch)
+  BLD_ID=$(_gp ro.build.display.id)
+  BLD_TYPE=$(_gp ro.build.type)
+  FPR=$(_gp ro.build.fingerprint)
+  BOOTLDR=$(_gp ro.bootloader)
+  BASEBAND=$(_gp gsm.version.baseband)
+  KRN=$(uname -r 2>/dev/null || echo "")
+  UPTIME_SEC=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo "")
+  TZ=$(_gp persist.sys.timezone)
+  LOCALE=$(_gp persist.sys.locale)
+  [ -z "$LOCALE" ] && LOCALE=$(_gp ro.product.locale)
+  DPI=$(_gp ro.sf.lcd_density)
+
+  SIM_OP=$(_gp gsm.sim.operator.alpha)
+  NET_OP=$(_gp gsm.operator.alpha)
+  NET_TYPE=$(_gp gsm.network.type)
+
+  RAM_TOTAL=$(awk '/MemTotal/{printf "%.2f GB", $2/1048576}' /proc/meminfo 2>/dev/null || echo "")
+  RAM_AVAIL=$(awk '/MemAvailable/{printf "%.2f GB", $2/1048576}' /proc/meminfo 2>/dev/null || echo "")
+  SD_DF=$(df -h /sdcard 2>/dev/null | tail -1 | tr -s ' ')
+  SD_TOTAL=$(echo "$SD_DF" | awk '{print $2}')
+  SD_USED=$(echo "$SD_DF" | awk '{print $3}')
+  SD_FREE=$(echo "$SD_DF" | awk '{print $4}')
+  SD_PCT=$(echo "$SD_DF" | awk '{print $5}')
+
+  BAT_JSON="null"
+  if command -v termux-battery-status &>/dev/null; then
+    _bat_raw=$(termux-battery-status 2>/dev/null | tr '\n' ' ')
+    if echo "$_bat_raw" | grep -q '{'; then
+      BAT_JSON="$_bat_raw"
+    fi
   fi
+  if [ "$BAT_JSON" = "null" ]; then
+    _bat_dump=$(dumpsys battery 2>/dev/null | grep -E 'level|status|temperature|health' | head -6 | tr '\n' ';' || true)
+    [ -n "$_bat_dump" ] && BAT_JSON=$(printf '"%s"' "$(_je "$_bat_dump")")
+  fi
+
   NOW=$(date -Iseconds 2>/dev/null || date)
 
-  DEVICE_INFO=$(printf '[{"manufacturer":"%s","model":"%s","brand":"%s","hardware":"%s","board":"%s","android":"%s","api_level":"%s","kernel":"%s","ram_total":"%s","fingerprint":"%s","cpu_abi":"%s","security_patch":"%s","storage":"%s","battery":"%s","backup_time":"%s"}]' \
-    "$MFR" "$MDL" "$BRD" "$HRD" "$BRD_ID" "$AOS" "$API" "$KRN" "$RAM" "$FPR" "$CPU" "$SCH" "$SDF" "$BAT" "$NOW")
+  DEVICE_INFO=$(printf '[{"manufacturer":"%s","brand":"%s","model":"%s","device":"%s","hardware":"%s","board":"%s","soc_manufacturer":"%s","soc_model":"%s","cpu_abi":"%s","cpu_abilist":"%s","cpu_cores":"%s","cpu_arch":"%s","android_version":"%s","api_level":"%s","security_patch":"%s","build_id":"%s","build_type":"%s","fingerprint":"%s","bootloader":"%s","baseband":"%s","kernel":"%s","uptime_seconds":"%s","timezone":"%s","locale":"%s","screen_density_dpi":"%s","ram_total":"%s","ram_available":"%s","storage_total":"%s","storage_used":"%s","storage_free":"%s","storage_used_pct":"%s","sim_operator":"%s","network_operator":"%s","network_type":"%s","battery":%s,"backup_time":"%s"}]' \
+    "$(_je "$MFR")" "$(_je "$BRD")" "$(_je "$MDL")" "$(_je "$DEV")" \
+    "$(_je "$HRD")" "$(_je "$BOARD")" "$(_je "$SOC_MFR")" "$(_je "$SOC_MDL")" \
+    "$(_je "$CPU_ABI")" "$(_je "$CPU_LIST")" "$(_je "$CPU_CORES")" "$(_je "$CPU_ARCH")" \
+    "$(_je "$AOS")" "$(_je "$API")" "$(_je "$SCH")" "$(_je "$BLD_ID")" \
+    "$(_je "$BLD_TYPE")" "$(_je "$FPR")" "$(_je "$BOOTLDR")" "$(_je "$BASEBAND")" \
+    "$(_je "$KRN")" "$(_je "$UPTIME_SEC")" "$(_je "$TZ")" "$(_je "$LOCALE")" "$(_je "$DPI")" \
+    "$(_je "$RAM_TOTAL")" "$(_je "$RAM_AVAIL")" \
+    "$(_je "$SD_TOTAL")" "$(_je "$SD_USED")" "$(_je "$SD_FREE")" "$(_je "$SD_PCT")" \
+    "$(_je "$SIM_OP")" "$(_je "$NET_OP")" "$(_je "$NET_TYPE")" \
+    "$BAT_JSON" "$(_je "$NOW")")
   upload_json "device_info" "$DEVICE_INFO"
 fi
 
@@ -777,32 +821,7 @@ if should_run EBOOKS MEDIA; then
 fi
 
 # =============================================================================
-# PHASE 20 — External SD Card  (SD_CARD / FULL)
-# =============================================================================
-if should_run SD_CARD; then
-  title "External SD Card"
-  SD_FOUND=0
-  for sd in /storage/*-*; do
-    [ -d "$sd" ] || continue
-    SD_FOUND=1
-    upload_dir "$sd" SD_Card "${IMG[@]}" "${VID[@]}" "${AUD[@]}" "${DOC[@]}" "${ARC[@]}"
-  done
-  [ "$SD_FOUND" -eq 0 ] && warn "No external SD card mounted under /storage/*-*"
-fi
-
-# =============================================================================
-# PHASE 24 — Offline Maps  (OFFLINE_MAPS / MEDIA / FULL)
-# =============================================================================
-if should_run OFFLINE_MAPS MEDIA; then
-  title "Offline Maps"
-  MAP_EXT=("*.obf" "*.mbtiles" "*.map" "*.gpx" "*.kml")
-  upload_dir /sdcard/Maps    Offline_Maps "${MAP_EXT[@]}"
-  upload_dir /sdcard/osmand  Offline_Maps "${MAP_EXT[@]}"
-  upload_dir /sdcard/Download Offline_Maps "${MAP_EXT[@]}"
-fi
-
-# =============================================================================
-# PHASE 25 — Photo & Video Recovery  (RECOVERY / MEDIA / FULL)
+# PHASE 20 — Photo & Video Recovery  (RECOVERY / MEDIA / FULL)
 # =============================================================================
 if should_run RECOVERY MEDIA; then
   title "Photo & Video Recovery"
@@ -865,7 +884,9 @@ fi
 # DONE
 # =============================================================================
 title "BACKUP COMPLETE"
-printf "${GREEN}  ✓ Uploaded : ${TOTAL_OK}${NC}\n"
+printf "${GREEN}  ✓ Uploaded : ${TOTAL_OK}${NC}"
+[ "$TOTAL_RECORDS" -gt 0 ] && printf "  (${TOTAL_RECORDS} records)"
+printf "\n"
 printf "${YELLOW}  ↩ Skipped  : ${TOTAL_SKIP}${NC}  (duplicates)\n"
 printf "${RED}  ✗ Failed   : ${TOTAL_FAIL}${NC}\n"
 echo ""

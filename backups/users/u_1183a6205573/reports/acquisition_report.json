@@ -1,0 +1,144 @@
+{
+  "user": "darshakkanani",
+  "user_id": "u_1183a6205573",
+  "generated": "2026-12-22T21:28:06",
+  "categories": {
+    "camera_dcim": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "pictures": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "screenshots": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "wallpapers": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "videos": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "audio": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "ringtones": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "whatsapp": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "telegram": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "downloads": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "documents": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "archives": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "ebooks": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "other": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "contacts": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "apks": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "sd_card": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "offline_maps": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "recovery": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "recovery/photos": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "recovery/videos": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "sms": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "call_logs": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "device_info": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "alarms_clock": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    },
+    "apps": {
+      "count": 0,
+      "size_mb": 0,
+      "last_upload": null
+    }
+  },
+  "totals": {
+    "files": 0,
+    "size_mb": 0.0,
+    "known_hashes": 0,
+    "active_categories": 0,
+    "categories": 26
+  }
+}

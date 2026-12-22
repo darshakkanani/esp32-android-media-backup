@@ -4,5 +4,11 @@
     "password_hash": "scrypt:32768:8:1$fpGzUZQSkVwqjJ3H$0314398e32daa8999d6201eff0de99f93d708949b0f8174defe6bb4dbcb728bba710295dbaad6a2ddc6eda032d51d3293c62ebeaec6c25e1b500607fd4bc6299",
     "backup_token": "dj2mUkWjHtX_vndzGHoTVUcHvx6LW9VP",
     "created_at": "2026-12-21T09:34:13.996860Z"
+  },
+  "hello": {
+    "user_id": "u_d1513726106a",
+    "password_hash": "scrypt:32768:8:1$sjzqTRxNqx0Z8iZW$61da604ec5be508fb51774cee0334ca646a58f574193443d71a44194832eafd7f1fbe95eb1a1adf832f3bc08b957da6fa2dc59f083ba9ab05785ac8642f5d01d",
+    "backup_token": "yctyI2OgVUqTLWW5l3wuGZEUbJ7a1cMH",
+    "created_at": "2026-12-22T16:00:37.891397Z"
   }
 }

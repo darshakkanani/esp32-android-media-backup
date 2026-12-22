@@ -25,7 +25,8 @@ API endpoints — DASHBOARD:
   GET  /health                 Liveness probe
   GET  /files                  Media gallery (HTML)
   GET  /download/<id>          Download a stored file
-  GET  /report                 JSON acquisition report
+  GET  /report                 Audit report (HTML in a browser, JSON otherwise)
+  GET  /report?format=json     JSON acquisition report
   GET  /payloads/<filename>    Serve shell scripts to Termux (no auth)
   GET  /apk/<filename>         Serve APK files for Termux install
 """
@@ -42,9 +43,10 @@ import hashlib
 import logging
 import secrets
 import zipfile
+import threading
 import urllib.request
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
 
 from flask import (
@@ -95,8 +97,6 @@ FILE_CATEGORY_DIRS = {
     "Other":        "other",
     "contacts":     "contacts",
     "APKs":         "apks",
-    "SD_Card":         "sd_card",
-    "Offline_Maps":    "offline_maps",
     "Recovery":        "recovery",
     "Recovery_Photos": "recovery/photos",
     "Recovery_Videos": "recovery/videos",
@@ -161,6 +161,9 @@ log = logging.getLogger("server")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = (MAX_FILE_MB + 10) * 1024 * 1024
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
 
 _SECRET_FILE = _BASE_DIR / ".secret_key"
 if os.environ.get("SECRET_KEY"):
@@ -173,30 +176,84 @@ else:
     app.secret_key = _sk
 
 USERS_FILE = _BASE_DIR / "users.json"
+_USERS_LOCK = threading.Lock()
 
 def _load_users() -> dict:
-    if not USERS_FILE.exists():
-        return {}
-    try:
-        return json.loads(USERS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    with _USERS_LOCK:
+        if not USERS_FILE.exists():
+            return {}
+        try:
+            data = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 def _save_users(users: dict) -> None:
-    USERS_FILE.write_text(json.dumps(users, indent=2), encoding="utf-8")
+    with _USERS_LOCK:
+        tmp = USERS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(users, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(USERS_FILE))
 
 def _find_user_by_token(token: str):
     if not token:
         return None
     for username, info in _load_users().items():
-        if hmac.compare_digest(token, info.get("backup_token", "")):
+        bt = info.get("backup_token", "")
+        if bt and hmac.compare_digest(token, bt):
             return {"username": username, **info}
     return None
 
 def _user_root(user_id: str) -> Path:
-    root = BACKUP_DIR / "users" / user_id
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,64}", str(user_id)):
+        raise ValueError("Invalid user_id")
+    users_base = (BACKUP_DIR / "users").resolve()
+    root = (users_base / user_id).resolve()
+    root.relative_to(users_base)
     (root / "reports").mkdir(parents=True, exist_ok=True)
     return root
+
+def _append_activity_for(root: Path, user_id: str, username: str, action: str, detail: str = "") -> None:
+    act_path = root / "reports" / "activity.jsonl"
+    act_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "user_id": user_id,
+        "username": username,
+        "action": action,
+        "detail": detail,
+    }
+    with open(act_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+def _load_activity_for(root: Path, limit: int = 25) -> list[dict]:
+    act_path = root / "reports" / "activity.jsonl"
+    if not act_path.exists():
+        return []
+    rows: list[dict] = []
+    try:
+        lines = act_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in reversed(lines[-200:]):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except Exception:
+                continue
+            if len(rows) >= limit:
+                break
+    except Exception:
+        return []
+    return rows
+
+@app.after_request
+def _no_cache_headers(response):
+    """Prevent browsers/proxies from caching user-scoped responses across sessions."""
+    if not request.path.startswith("/payloads/") and not request.path.startswith("/apk/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
 
 def _load_manifest_for(root: Path) -> dict[str, str]:
     manifest = root / "reports" / "sha256_manifest.txt"
@@ -256,7 +313,7 @@ def _sha256_file(path: Path) -> str:
 # ── Auth decorators ────────────────────────────────────────────────────────────
 
 def require_token(fn):
-    """Authenticate upload requests via per-user X-Backup-Token (or legacy UPLOAD_TOKEN)."""
+    """Authenticate upload requests via per-user X-Backup-Token (or scoped legacy UPLOAD_TOKEN)."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         provided = request.headers.get("X-Backup-Token", "").strip()
@@ -266,22 +323,30 @@ def require_token(fn):
             g.backup_root = _user_root(user["user_id"])
             return fn(*args, **kwargs)
         if UPLOAD_TOKEN and hmac.compare_digest(provided, UPLOAD_TOKEN):
-            g.user = {"username": "admin", "user_id": "legacy"}
-            g.backup_root = BACKUP_DIR
+            g.user = {"username": "legacy", "user_id": "legacy"}
+            g.backup_root = _user_root("legacy")
             return fn(*args, **kwargs)
         log.warning("Upload auth failure from %s", request.remote_addr)
         return jsonify({"ok": False, "error": "Unauthorized — valid X-Backup-Token required"}), 401
     return wrapper
 
 def require_login(fn):
-    """Protect browser dashboard/gallery/download routes with session login."""
+    """Protect browser dashboard/gallery/API routes with strict session + user_id validation."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         uname = session.get("username", "")
+        uid   = session.get("user_id", "")
         users = _load_users()
-        if not uname or uname not in users:
+        info  = users.get(uname)
+        if not uname or not uid or not info or info.get("user_id") != uid:
+            session.clear()
+            accept = request.headers.get("Accept", "")
+            report_as_json = request.path == "/report" and (
+                request.args.get("format") == "json" or "text/html" not in accept
+            )
+            if request.path.startswith("/api/") or report_as_json:
+                return jsonify({"ok": False, "error": "Unauthorized — login required"}), 401
             return redirect(url_for("login"))
-        info = users[uname]
         g.user = {"username": uname, **info}
         g.backup_root = _user_root(info["user_id"])
         return fn(*args, **kwargs)
@@ -359,6 +424,13 @@ def upload():
         "sha256":        server_sha,
         "client_mtime":  request.form.get("mtime", ""),
     })
+    _append_activity_for(
+        g.backup_root,
+        g.user["user_id"],
+        g.user["username"],
+        "upload_file",
+        f"{subdir}/{stored_name} ({size_bytes // 1024} KB)",
+    )
 
     log.info("[%s] FILE  %-16s → %-26s (%d KB)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024)
     return jsonify({"ok": True, "saved": stored_name,
@@ -480,6 +552,13 @@ def upload_json():
     _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
 
     count = payload["count"]
+    _append_activity_for(
+        g.backup_root,
+        g.user["user_id"],
+        g.user["username"],
+        "upload_json",
+        f"{subdir}/{fname} ({count} records)",
+    )
     log.info("[%s] JSON  %-16s → %-26s (%d records)", g.user["username"], category, f"{subdir}/", count)
     return jsonify({"ok": True, "saved": fname, "category": subdir,
                     "count": count, "sha256": sha}), 200
@@ -498,7 +577,12 @@ def login():
         users = _load_users()
         user  = users.get(uname)
         if user and check_password_hash(user["password_hash"], pw):
+            session.clear()
+            session.permanent = True
             session["username"] = uname
+            session["user_id"]  = user["user_id"]
+            root = _user_root(user["user_id"])
+            _append_activity_for(root, user["user_id"], uname, "login", "Signed in to vault")
             return redirect(url_for("dashboard"))
         error = "Invalid username or password."
     return render_template_string(AUTH_HTML, mode="login", error=error)
@@ -527,8 +611,12 @@ def signup():
                     "created_at":    datetime.utcnow().isoformat() + "Z",
                 }
                 _save_users(users)
-                _user_root(uid)
+                root = _user_root(uid)
+                _append_activity_for(root, uid, uname, "signup", "Provisioned isolated vault")
+                session.clear()
+                session.permanent = True
                 session["username"] = uname
+                session["user_id"]  = uid
                 log.info("New user registered: %s (%s)", uname, uid)
                 return redirect(url_for("dashboard"))
     return render_template_string(AUTH_HTML, mode="signup", error=error)
@@ -548,6 +636,7 @@ def rotate_token():
     if uname in users:
         users[uname]["backup_token"] = secrets.token_urlsafe(24)
         _save_users(users)
+        _append_activity_for(g.backup_root, g.user["user_id"], uname, "rotate_token", "Rotated X-Backup-Token")
     return redirect(url_for("dashboard"))
 
 
@@ -562,6 +651,7 @@ def delete_all_backups():
             else:
                 child.unlink(missing_ok=True)
     (g.backup_root / "reports").mkdir(parents=True, exist_ok=True)
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "delete_all", "Purged all user vault data")
     log.info("[%s] Deleted all backed-up data.", g.user["username"])
     return redirect(url_for("dashboard", deleted="1"))
 
@@ -575,30 +665,51 @@ def health():
     return jsonify({"status": "ok", "max_file_mb": MAX_FILE_MB}), 200
 
 
+def _collect_groups(root: Path) -> dict:
+    """Per-category file counts for the signed-in user's vault."""
+    seen_dirs: set = set()
+    groups: dict = {}
+    for subdir in list(FILE_CATEGORY_DIRS.values()) + list(JSON_CATEGORY_DIRS.values()):
+        if subdir in seen_dirs:
+            continue
+        seen_dirs.add(subdir)
+        d = root / subdir
+        if not d.exists():
+            groups[subdir] = {
+                "count": 0, "size_bytes": 0, "size_mb": 0,
+                "files": [], "last_upload": None,
+            }
+            continue
+        files = [p for p in d.iterdir() if p.is_file()]
+        size = sum(p.stat().st_size for p in files)
+        last = max((p.stat().st_mtime for p in files), default=0)
+        groups[subdir] = {
+            "count": len(files),
+            "size_bytes": size,
+            "size_mb": round(size / 1_048_576, 2),
+            "files": sorted((p.name for p in files), reverse=True)[:10],
+            "last_upload": datetime.fromtimestamp(last).isoformat(timespec="seconds") if last else None,
+        }
+    return groups
+
+
+def _shell_context() -> dict:
+    groups = _collect_groups(g.backup_root)
+    return {
+        "groups": groups,
+        "grand_count": sum(info["count"] for info in groups.values()),
+        "username": g.user["username"],
+        "user_id": g.user["user_id"],
+    }
+
+
 @app.route("/", methods=["GET"])
 @require_login
 def dashboard():
     """User-scoped backup dashboard — shows only the logged-in user's categories."""
-    seen_dirs: set = set()
-    groups: dict = {}
-    for label, subdir in {**FILE_CATEGORY_DIRS, **JSON_CATEGORY_DIRS}.items():
-        if subdir in seen_dirs:
-            continue
-        seen_dirs.add(subdir)
-        d = g.backup_root / subdir
-        if not d.exists():
-            groups[subdir] = {"count": 0, "size_mb": 0, "files": []}
-            continue
-        files = [p for p in d.iterdir() if p.is_file()]
-        size  = sum(p.stat().st_size for p in files)
-        groups[subdir] = {
-            "count":   len(files),
-            "size_mb": round(size / 1_048_576, 2),
-            "files":   sorted([p.name for p in files], reverse=True)[:10],
-        }
-
-    grand_count = sum(g_info["count"] for g_info in groups.values())
-    grand_mb    = round(sum(g_info["size_mb"] for g_info in groups.values()), 1)
+    groups = _collect_groups(g.backup_root)
+    grand_count = sum(info["count"] for info in groups.values())
+    grand_mb    = round(sum(info["size_bytes"] for info in groups.values()) / 1_048_576, 1)
     proto       = request.headers.get("X-Forwarded-Proto", request.scheme)
     host        = request.headers.get("X-Forwarded-Host", request.host)
     server_url  = f"{proto}://{host}".rstrip("/")
@@ -611,11 +722,38 @@ def dashboard():
         groups=groups,
         grand_count=grand_count,
         grand_mb=grand_mb,
+        nav="overview",
         username=g.user["username"],
+        user_id=g.user["user_id"],
         backup_token=g.user["backup_token"],
         server_url=server_url,
+        activity=_load_activity_for(g.backup_root, limit=12),
         deleted=(request.args.get("deleted") == "1"),
     )
+
+
+@app.route("/api/me", methods=["GET"])
+@require_login
+def api_me():
+    """Return the authenticated user's isolated profile metadata."""
+    return jsonify({
+        "ok": True,
+        "username": g.user["username"],
+        "user_id": g.user["user_id"],
+        "created_at": g.user.get("created_at", ""),
+    }), 200
+
+
+@app.route("/api/activity", methods=["GET"])
+@require_login
+def api_activity():
+    """Return activity logs strictly scoped to the authenticated user."""
+    return jsonify({
+        "ok": True,
+        "user_id": g.user["user_id"],
+        "username": g.user["username"],
+        "activity": _load_activity_for(g.backup_root, limit=50),
+    }), 200
 
 
 @app.route("/files", methods=["GET"])
@@ -641,8 +779,15 @@ def files_gallery():
         for fname in fnames
     ) / 1_048_576
 
-    return render_template_string(GALLERY_HTML, groups=groups,
-                                  total=total, total_mb=round(total_mb, 1))
+    shell = _shell_context()
+    return render_template_string(
+        GALLERY_HTML,
+        media=groups,
+        total=total,
+        total_mb=round(total_mb, 1),
+        nav="gallery",
+        **shell,
+    )
 
 
 @app.route("/viewer", methods=["GET"])
@@ -653,7 +798,7 @@ def viewer():
         ("Media", ["camera_dcim", "pictures", "screenshots", "wallpapers", "videos", "whatsapp", "telegram"]),
         ("Recovery", ["recovery/photos", "recovery/videos", "recovery"]),
         ("Personal Data", ["contacts", "sms", "call_logs", "alarms_clock", "device_info", "apps"]),
-        ("Files & Audio", ["audio", "ringtones", "downloads", "documents", "archives", "ebooks", "apks", "sd_card", "offline_maps", "other"]),
+        ("Files & Audio", ["audio", "ringtones", "downloads", "documents", "archives", "ebooks", "apks", "other"]),
     ]
 
     cat_counts: dict[str, int] = {}
@@ -682,13 +827,15 @@ def viewer():
                 "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
             })
 
+    shell = _shell_context()
     return render_template_string(
         VIEWER_HTML,
         sections=sections,
         cat_counts=cat_counts,
         selected=selected,
         items=items,
-        username=g.user["username"],
+        nav="explorer",
+        **shell,
     )
 
 
@@ -739,42 +886,53 @@ def download_file(file_id):
     return send_from_directory(str(candidate.parent), candidate.name, as_attachment=True)
 
 
+def _build_report() -> dict:
+    groups = _collect_groups(g.backup_root)
+    categories = {
+        subdir: {
+            "count": info["count"],
+            "size_mb": info["size_mb"],
+            "last_upload": info["last_upload"],
+        }
+        for subdir, info in groups.items()
+    }
+    grand_bytes = sum(info["size_bytes"] for info in groups.values())
+    return {
+        "user": g.user["username"],
+        "user_id": g.user["user_id"],
+        "generated": datetime.now().isoformat(timespec="seconds"),
+        "categories": categories,
+        "totals": {
+            "files": sum(info["count"] for info in groups.values()),
+            "size_mb": round(grand_bytes / 1_048_576, 2),
+            "known_hashes": len(_load_manifest_for(g.backup_root)),
+            "active_categories": sum(1 for info in groups.values() if info["count"] > 0),
+            "categories": len(groups),
+        },
+    }
+
+
 @app.route("/report", methods=["GET"])
 @require_login
 def report():
-    result  = {"user": g.user["username"], "generated": datetime.now().isoformat(), "categories": {}, "totals": {}}
-    grand_count = 0
-    grand_bytes = 0
-
-    seen: set = set()
-    for subdir in list(FILE_CATEGORY_DIRS.values()) + list(JSON_CATEGORY_DIRS.values()):
-        if subdir in seen:
-            continue
-        seen.add(subdir)
-        d = g.backup_root / subdir
-        if not d.exists():
-            result["categories"][subdir] = {"count": 0, "size_mb": 0}
-            continue
-        files = [p for p in d.iterdir() if p.is_file()]
-        size  = sum(p.stat().st_size for p in files)
-        last  = max((p.stat().st_mtime for p in files), default=0)
-        result["categories"][subdir] = {
-            "count":       len(files),
-            "size_mb":     round(size / 1_048_576, 2),
-            "last_upload": datetime.fromtimestamp(last).isoformat() if last else None,
-        }
-        grand_count += len(files)
-        grand_bytes += size
-
-    result["totals"] = {
-        "files":        grand_count,
-        "size_mb":      round(grand_bytes / 1_048_576, 2),
-        "known_hashes": len(_load_manifest_for(g.backup_root)),
-    }
+    result = _build_report()
     report_json = g.backup_root / "reports" / "acquisition_report.json"
     report_json.parent.mkdir(parents=True, exist_ok=True)
     report_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return jsonify(result), 200
+    wants_html = (
+        request.args.get("format") != "json"
+        and "text/html" in request.headers.get("Accept", "")
+    )
+    if not wants_html:
+        return jsonify(result), 200
+    shell = _shell_context()
+    return render_template_string(
+        REPORT_HTML,
+        report=result,
+        nav="report",
+        activity=_load_activity_for(g.backup_root, limit=20),
+        **shell,
+    )
 
 
 @app.route("/payloads/<filename>", methods=["GET"])
@@ -804,13 +962,18 @@ def download_zip():
     if sub:
         if ".." in sub or sub.startswith("/"):
             abort(400)
-        root = g.backup_root / sub
+        root = (g.backup_root / sub).resolve()
+        try:
+            root.relative_to(g.backup_root.resolve())
+        except ValueError:
+            abort(403)
         if not root.exists():
             return jsonify({"error": f"Category '{sub}' not found"}), 404
-        zip_name = f"backup_{sub.replace('/', '_')}.zip"
+        zip_name = f"{g.user['username']}_{sub.replace('/', '_')}.zip"
     else:
         root = g.backup_root
         zip_name = f"{g.user['username']}_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "download_zip", sub or "all")
 
     def generate():
         buf = io.BytesIO()
@@ -852,421 +1015,1557 @@ def get_ngrok_url() -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# HTML TEMPLATES
+# HTML TEMPLATES — Monochrome SaaS Design System (Light & Dark)
 # ══════════════════════════════════════════════════════════════════════════════
+
+_UI_HEAD = """<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>
+(function(){
+  try {
+    var t = localStorage.getItem('pv-theme');
+    if (!t) t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', t);
+  } catch(e) {}
+})();
+</script>"""
+
+_UI_CSS = """
+:root{
+  --bg:#ffffff;
+  --bg-subtle:#fafafa;
+  --bg-muted:#f4f4f5;
+  --surface:#ffffff;
+  --surface-hover:#f4f4f5;
+  --border:#e4e4e7;
+  --border-strong:#d4d4d8;
+  --text:#09090b;
+  --text-secondary:#52525b;
+  --text-muted:#71717a;
+  --accent:#09090b;
+  --accent-fg:#ffffff;
+  --accent-hover:#27272a;
+  --code-bg:#f4f4f5;
+  --code-fg:#18181b;
+  --topbar-bg:rgba(255,255,255,0.84);
+  --shadow-sm:0 1px 2px rgba(0,0,0,0.04);
+  --shadow-md:0 4px 16px rgba(0,0,0,0.06);
+  --shadow-lg:0 20px 48px rgba(0,0,0,0.12);
+  --grid-dot:rgba(9,9,11,0.08);
+  --radius-sm:6px;
+  --radius-md:8px;
+  --radius-lg:12px;
+  --font-sans:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+  --font-mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+[data-theme="dark"]{
+  --bg:#000000;
+  --bg-subtle:#09090b;
+  --bg-muted:#18181b;
+  --surface:#0a0a0c;
+  --surface-hover:#141417;
+  --border:#27272a;
+  --border-strong:#3f3f46;
+  --text:#fafafa;
+  --text-secondary:#a1a1aa;
+  --text-muted:#71717a;
+  --accent:#fafafa;
+  --accent-fg:#09090b;
+  --accent-hover:#e4e4e7;
+  --code-bg:#111113;
+  --code-fg:#e4e4e7;
+  --topbar-bg:rgba(9,9,11,0.84);
+  --shadow-sm:0 1px 2px rgba(0,0,0,0.45);
+  --shadow-md:0 6px 20px rgba(0,0,0,0.55);
+  --shadow-lg:0 24px 60px rgba(0,0,0,0.8);
+  --grid-dot:rgba(255,255,255,0.08);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+body{
+  font-family:var(--font-sans);
+  background:var(--bg);
+  color:var(--text);
+  min-height:100vh;
+  line-height:1.5;
+  transition:background-color .2s ease,color .2s ease;
+}
+a{color:inherit;text-decoration:none}
+button,input{font-family:inherit}
+svg.icon{
+  width:15px;height:15px;
+  stroke:currentColor;fill:none;
+  stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;
+  flex-shrink:0;
+}
+.mono{font-family:var(--font-mono)}
+.tabular{font-variant-numeric:tabular-nums}
+
+/* Top Navigation */
+.topbar{
+  position:sticky;top:0;z-index:40;
+  height:56px;
+  background:var(--topbar-bg);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--border);
+  padding:0 24px;
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+}
+.topbar-left,.topbar-right{display:flex;align-items:center;gap:12px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:.92rem;letter-spacing:-0.015em}
+.brand-mark{
+  width:28px;height:28px;border-radius:var(--radius-sm);
+  background:var(--accent);color:var(--accent-fg);
+  display:flex;align-items:center;justify-content:center;
+}
+.status-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:2px 8px;border-radius:999px;
+  border:1px solid var(--border);background:var(--bg-subtle);
+  font-size:.7rem;font-weight:500;color:var(--text-secondary);
+  letter-spacing:.02em;text-transform:uppercase;
+}
+.pulse-dot{
+  width:6px;height:6px;border-radius:50%;background:var(--text);
+  animation:pvPulse 2.4s ease-in-out infinite;
+}
+@keyframes pvPulse{0%,100%{opacity:1}50%{opacity:.25}}
+
+.nav-tabs{display:flex;align-items:center;gap:4px;margin-left:12px}
+.nav-tab{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:6px 11px;border-radius:var(--radius-sm);
+  font-size:.82rem;font-weight:500;color:var(--text-secondary);
+  transition:background-color .15s,color .15s;
+}
+.nav-tab:hover{background:var(--bg-muted);color:var(--text)}
+.nav-tab.active{background:var(--bg-muted);color:var(--text);font-weight:600}
+
+/* Buttons */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:34px;padding:0 12px;border-radius:var(--radius-sm);
+  font-size:.81rem;font-weight:500;border:1px solid transparent;
+  cursor:pointer;white-space:nowrap;
+  transition:background-color .15s,border-color .15s,color .15s,transform .1s;
+}
+.btn:active{transform:scale(.98)}
+.btn-primary{background:var(--accent);color:var(--accent-fg)}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-secondary{background:var(--surface);color:var(--text);border-color:var(--border)}
+.btn-secondary:hover{background:var(--surface-hover);border-color:var(--border-strong)}
+.btn-ghost{background:transparent;color:var(--text-secondary)}
+.btn-ghost:hover{background:var(--bg-muted);color:var(--text)}
+.btn-icon{width:34px;padding:0}
+.btn-sm{height:28px;padding:0 9px;font-size:.76rem}
+
+/* Theme Toggle */
+[data-theme="dark"] .icon-moon{display:none}
+[data-theme="light"] .icon-sun, :root:not([data-theme="dark"]) .icon-sun{display:none}
+
+/* Tooltips */
+[data-tooltip]{position:relative}
+[data-tooltip]:hover::after{
+  content:attr(data-tooltip);
+  position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);
+  padding:4px 8px;border-radius:4px;
+  background:var(--accent);color:var(--accent-fg);
+  font-size:.72rem;font-weight:500;white-space:nowrap;
+  pointer-events:none;z-index:60;box-shadow:var(--shadow-sm);
+}
+
+/* Dropdown */
+.dropdown{position:relative}
+.dropdown-menu{
+  display:none;position:absolute;right:0;top:calc(100% + 6px);
+  min-width:220px;background:var(--surface);
+  border:1px solid var(--border);border-radius:var(--radius-md);
+  box-shadow:var(--shadow-lg);padding:6px;z-index:50;
+}
+.dropdown.open .dropdown-menu{display:block;animation:fadeSlide .14s ease-out}
+@keyframes fadeSlide{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+.dropdown-header{padding:8px 10px;border-bottom:1px solid var(--border);margin-bottom:4px}
+.dropdown-header .name{font-size:.82rem;font-weight:600;color:var(--text)}
+.dropdown-header .role{font-size:.72rem;color:var(--text-muted)}
+.dropdown-item{
+  width:100%;display:flex;align-items:center;gap:8px;
+  padding:8px 10px;border-radius:var(--radius-sm);
+  font-size:.8rem;font-weight:500;color:var(--text-secondary);
+  background:none;border:none;cursor:pointer;text-align:left;
+  transition:background-color .12s,color .12s;
+}
+.dropdown-item:hover{background:var(--bg-muted);color:var(--text)}
+.dropdown-divider{height:1px;background:var(--border);margin:4px 0}
+
+/* Inputs */
+.input{
+  height:36px;padding:0 12px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--surface);color:var(--text);
+  font-size:.84rem;transition:border-color .15s,box-shadow .15s;
+}
+.input::placeholder{color:var(--text-muted)}
+.input:focus{outline:none;border-color:var(--border-strong);box-shadow:0 0 0 3px var(--bg-muted)}
+
+/* Modals */
+.modal{
+  display:none;position:fixed;inset:0;z-index:70;
+  background:rgba(0,0,0,0.65);backdrop-filter:blur(6px);
+  align-items:center;justify-content:center;padding:20px;
+}
+.modal.open{display:flex;animation:fadeIn .15s ease-out}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.modal-box{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-lg);padding:24px;max-width:420px;width:100%;
+  box-shadow:var(--shadow-lg);
+}
+.modal-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.modal-head h3{font-size:1rem;font-weight:600;letter-spacing:-0.01em}
+.modal-box p{font-size:.84rem;color:var(--text-secondary);line-height:1.55;margin-bottom:20px}
+.modal-actions{display:flex;gap:8px;justify-content:flex-end}
+
+/* Toast */
+.toast{
+  position:fixed;bottom:20px;right:20px;z-index:80;
+  padding:9px 14px;border-radius:var(--radius-sm);
+  background:var(--accent);color:var(--accent-fg);
+  font-size:.8rem;font-weight:500;box-shadow:var(--shadow-md);
+  opacity:0;transform:translateY(8px);pointer-events:none;
+  transition:opacity .18s,transform .18s;
+}
+.toast.show{opacity:1;transform:translateY(0)}
+
+/* Full-Width SaaS App Shell */
+.app-shell{display:flex;min-height:100vh;width:100%}
+.app-sidebar{
+  width:248px;flex-shrink:0;
+  background:var(--bg-subtle);border-right:1px solid var(--border);
+  display:flex;flex-direction:column;
+  height:100vh;position:sticky;top:0;z-index:45;
+}
+.sb-brand{
+  height:56px;padding:0 16px;border-bottom:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+}
+.sb-scroll{flex:1;overflow-y:auto;padding:14px 10px}
+.sb-sec{
+  font-size:.67rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
+  color:var(--text-muted);padding:12px 10px 6px;
+}
+.sb-sec:first-child{padding-top:2px}
+.sb-link{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 10px;border-radius:var(--radius-sm);
+  font-size:.82rem;font-weight:500;color:var(--text-secondary);
+  margin-bottom:2px;transition:background-color .12s,color .12s;
+}
+.sb-link:hover{background:var(--bg-muted);color:var(--text)}
+.sb-link.active{background:var(--accent);color:var(--accent-fg);font-weight:600}
+.sb-link-l{display:flex;align-items:center;gap:9px;min-width:0}
+.sb-link-l span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-pill{
+  font-family:var(--font-mono);font-size:.68rem;
+  padding:1px 6px;border-radius:999px;
+  background:var(--bg-muted);color:var(--text-muted);flex-shrink:0;
+}
+.sb-link.active .sb-pill{background:rgba(128,128,128,0.28);color:var(--accent-fg)}
+.sb-foot{
+  padding:12px;border-top:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+}
+.sb-user{min-width:0}
+.sb-user .u-name{font-size:.8rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-user .u-id{font-size:.69rem;color:var(--text-muted);font-family:var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.app-main{flex:1;min-width:0;display:flex;flex-direction:column;width:100%}
+.app-content{flex:1;width:100%;padding:24px 32px 48px}
+.crumb{display:flex;align-items:center;gap:8px;font-size:.84rem;color:var(--text-muted)}
+.crumb strong{color:var(--text);font-weight:600}
+.sb-toggle{display:none}
+.sb-backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:42}
+
+@media(max-width:960px){
+  .sb-toggle{display:inline-flex}
+  .app-sidebar{position:fixed;left:-260px;top:0;transition:left .2s ease}
+  .app-sidebar.open{left:0}
+  .sb-backdrop.open{display:block}
+  .app-content{padding:20px 16px 40px}
+}
+@media(max-width:860px){
+  .nav-tabs{display:none}
+  .status-pill{display:none}
+  .topbar{padding:0 16px}
+}
+.data-table{width:100%;border-collapse:collapse;font-size:.8rem}
+.data-table th,.data-table td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+.data-table th{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted);background:var(--bg-subtle)}
+.data-table tbody tr:hover td{background:var(--surface-hover)}
+.data-table td.wrap{white-space:normal}
+"""
+
+_UI_SCRIPT = """
+function toggleAppSidebar(){
+  var s = document.getElementById('appSidebar');
+  var b = document.getElementById('sbBackdrop');
+  if(s) s.classList.toggle('open');
+  if(b) b.classList.toggle('open');
+}
+function toggleTheme(){
+  var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  var next = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('pv-theme', next); } catch(e) {}
+}
+function showToast(msg){
+  var el = document.getElementById('pvToast');
+  if(!el) return;
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(function(){ el.classList.remove('show'); }, 2200);
+}
+document.addEventListener('click', function(e){
+  document.querySelectorAll('.dropdown.open').forEach(function(d){
+    if(!d.contains(e.target)) d.classList.remove('open');
+  });
+});
+document.addEventListener('keydown', function(e){
+  if(e.key === 'Escape'){
+    document.querySelectorAll('.modal.open').forEach(function(m){ m.classList.remove('open'); });
+    document.querySelectorAll('.dropdown.open').forEach(function(d){ d.classList.remove('open'); });
+  }
+});
+"""
+
+_THEME_BTN_HTML = """<button type="button" class="btn btn-secondary btn-icon" onclick="toggleTheme()" aria-label="Toggle theme" data-tooltip="Toggle theme">
+  <svg class="icon icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+  <svg class="icon icon-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+</button>"""
+
+_APP_SIDEBAR = """
+  <aside id="appSidebar" class="app-sidebar">
+    <div class="sb-brand">
+      <a class="brand" href="/">
+        <div class="brand-mark">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/></svg>
+        </div>
+        <span>PixelVault</span>
+      </a>
+      <span class="status-pill"><span class="pulse-dot"></span>Live</span>
+    </div>
+    <div class="sb-scroll">
+      <div class="sb-sec">Workspace</div>
+      <a class="sb-link {{ 'active' if nav == 'overview' else '' }}" href="/">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg><span>Overview</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'explorer' else '' }}" href="/viewer">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span>Data Explorer</span></span>
+        <span class="sb-pill">{{ grand_count }}</span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'gallery' else '' }}" href="/files">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg><span>Media Gallery</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'report' else '' }}" href="/report">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg><span>Audit Report</span></span>
+      </a>
+      <div class="sb-sec">Quick Channels</div>
+      {% for ch in ['camera_dcim', 'contacts', 'sms', 'call_logs', 'whatsapp', 'recovery/photos'] %}
+      <a class="sb-link" href="/viewer?category={{ ch }}">
+        <span class="sb-link-l"><span style="text-transform:capitalize">{{ ch.replace('_', ' ').replace('/', ' · ') }}</span></span>
+        <span class="sb-pill">{{ groups.get(ch, {}).get('count', 0) }}</span>
+      </a>
+      {% endfor %}
+    </div>
+    <div class="sb-foot">
+      <div class="sb-user">
+        <div class="u-name">{{ username }}</div>
+        <div class="u-id">{{ user_id }}</div>
+      </div>
+      <a class="btn btn-ghost btn-icon" href="/logout" data-tooltip="Sign out">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+      </a>
+    </div>
+  </aside>
+"""
 
 AUTH_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{ 'Create Account' if mode == 'signup' else 'Sign In' }} · PixelVault Backup</title>
+""" + _UI_HEAD + """
+<title>{{ 'Create Vault' if mode == 'signup' else 'Sign In' }} · PixelVault</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
-.box{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:34px 32px;width:100%;max-width:400px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
-.brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}
-.logo{width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#2563eb,#0d9488);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1rem}
-h1{font-size:1.3rem;font-weight:700;color:#0f172a}
-.sub{font-size:.85rem;color:#64748b;margin-bottom:22px}
-label{display:block;font-size:.8rem;font-weight:600;margin-bottom:6px;color:#334155}
-input{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:.92rem;margin-bottom:16px;transition:border-color .15s}
-input:focus{outline:none;border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.12)}
-button{width:100%;padding:11px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:.94rem;font-weight:600;cursor:pointer;transition:background .15s}
-button:hover{background:#1d4ed8}
-.err{background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:.82rem;margin-bottom:16px}
-.switch{margin-top:18px;font-size:.84rem;color:#64748b;text-align:center}
-.switch a{color:#2563eb;text-decoration:none;font-weight:600}
+""" + _UI_CSS + """
+.auth-split{display:grid;grid-template-columns:1fr 1fr;min-height:100vh;width:100%}
+.auth-hero{
+  background:var(--bg-subtle);border-right:1px solid var(--border);
+  padding:40px 48px;display:flex;flex-direction:column;justify-content:space-between;
+  background-image:radial-gradient(var(--grid-dot) 1px,transparent 1px);
+  background-size:24px 24px;
+}
+.hero-mid{max-width:460px}
+.hero-badge{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  border:1px solid var(--border);background:var(--surface);
+  font-size:.72rem;font-weight:500;color:var(--text-secondary);margin-bottom:20px;
+}
+.hero-mid h2{font-size:2rem;font-weight:600;letter-spacing:-0.03em;line-height:1.18;margin-bottom:14px}
+.hero-mid p{font-size:.92rem;color:var(--text-secondary);line-height:1.6;margin-bottom:28px}
+.spec-list{display:grid;gap:12px}
+.spec-item{
+  display:flex;align-items:flex-start;gap:12px;padding:12px 14px;
+  border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface);
+}
+.spec-item strong{display:block;font-size:.82rem;font-weight:600}
+.spec-item span{display:block;font-size:.76rem;color:var(--text-muted);margin-top:2px}
+
+.auth-pane{
+  position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  padding:32px 24px;background:var(--bg);
+}
+.auth-top{position:absolute;top:20px;right:24px}
+.auth-card{width:100%;max-width:380px}
+h1{font-size:1.4rem;font-weight:600;letter-spacing:-0.025em;margin-bottom:6px}
+.sub{font-size:.85rem;color:var(--text-secondary);margin-bottom:24px}
+.field{margin-bottom:16px}
+.field label{display:block;font-size:.76rem;font-weight:500;color:var(--text-secondary);margin-bottom:6px}
+.field .input{width:100%;height:40px}
+.pw-wrap{position:relative}
+.pw-wrap .input{padding-right:40px}
+.pw-toggle{
+  position:absolute;right:10px;top:50%;transform:translateY(-50%);
+  background:none;border:none;color:var(--text-muted);cursor:pointer;padding:4px;
+  display:flex;align-items:center;justify-content:center;
+}
+.pw-toggle:hover{color:var(--text)}
+.err-box{
+  display:flex;align-items:center;gap:8px;
+  padding:10px 12px;border-radius:var(--radius-sm);
+  border:1px solid var(--border-strong);background:var(--bg-muted);
+  color:var(--text);font-size:.8rem;margin-bottom:18px;
+}
+.submit-btn{width:100%;height:40px;margin-top:6px}
+.auth-foot{
+  margin-top:22px;padding-top:16px;border-top:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;
+  font-size:.81rem;color:var(--text-secondary);
+}
+.auth-foot a{color:var(--text);font-weight:500;text-decoration:underline;text-underline-offset:3px}
+@media(max-width:900px){
+  .auth-split{grid-template-columns:1fr}
+  .auth-hero{display:none}
+}
 </style>
 </head>
 <body>
-<div class="box">
-  <div class="brand">
-    <div class="logo">AB</div>
-    <div>
-      <h1>{{ 'Create Account' if mode == 'signup' else 'Welcome Back' }}</h1>
+<div class="auth-split">
+  <section class="auth-hero">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+      </div>
+      <span>PixelVault</span>
     </div>
-  </div>
-  <p class="sub">Sign {{ 'up' if mode == 'signup' else 'in' }} to access your isolated Android backup &amp; recovery vault.</p>
-  {% if error %}<div class="err">{{ error }}</div>{% endif %}
-  <form method="POST">
-    <label>Username</label>
-    <input name="username" type="text" required autocomplete="username" placeholder="e.g. darshak">
-    <label>Password</label>
-    <input name="password" type="password" required autocomplete="{{ 'new-password' if mode == 'signup' else 'current-password' }}" placeholder="Min 6 characters">
-    <button type="submit">{{ 'Create Account' if mode == 'signup' else 'Sign In' }}</button>
-  </form>
-  <div class="switch">
-    {% if mode == 'signup' %}
-      Already have an account? <a href="/login">Sign in</a>
-    {% else %}
-      New here? <a href="/signup">Create an account</a>
-    {% endif %}
-  </div>
+    <div class="hero-mid">
+      <span class="hero-badge"><span class="pulse-dot"></span>Isolated Endpoint Vault</span>
+      <h2>Forensic-grade Android backup &amp; recovery.</h2>
+      <p>Every operator receives an isolated storage namespace, dedicated bearer token, and SHA-256 verified artifact pipeline.</p>
+      <div class="spec-list">
+        <div class="spec-item">
+          <svg class="icon" style="margin-top:2px" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <div><strong>Per-User Data Isolation</strong><span>Strict session &amp; directory boundaries per user ID.</span></div>
+        </div>
+        <div class="spec-item">
+          <svg class="icon" style="margin-top:2px" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+          <div><strong>SHA-256 Deduplicated Ingest</strong><span>Every uploaded artifact is hash-verified on arrival.</span></div>
+        </div>
+      </div>
+    </div>
+    <div style="font-size:.74rem;color:var(--text-muted)">PixelVault Security Architecture · Multi-Tenant Edition</div>
+  </section>
+
+  <section class="auth-pane">
+    <div class="auth-top">""" + _THEME_BTN_HTML + """</div>
+    <div class="auth-card">
+      <h1>{{ 'Create isolated vault' if mode == 'signup' else 'Sign in to vault' }}</h1>
+      <p class="sub">{{ 'Provision a dedicated per-user backup namespace.' if mode == 'signup' else 'Authenticate to access your encrypted Android artifacts.' }}</p>
+
+      {% if error %}
+      <div class="err-box">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+        <span>{{ error }}</span>
+      </div>
+      {% endif %}
+
+      <form method="POST">
+        <div class="field">
+          <label for="uname">Username</label>
+          <input id="uname" class="input" name="username" type="text" required autocomplete="username" placeholder="e.g. operator">
+        </div>
+        <div class="field">
+          <label for="pw">Password</label>
+          <div class="pw-wrap">
+            <input id="pw" class="input" name="password" type="password" required autocomplete="{{ 'new-password' if mode == 'signup' else 'current-password' }}" placeholder="Minimum 6 characters">
+            <button type="button" class="pw-toggle" onclick="var i=document.getElementById('pw');i.type=i.type==='password'?'text':'password'" aria-label="Show password">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary submit-btn">{{ 'Create Account' if mode == 'signup' else 'Continue' }}</button>
+      </form>
+
+      <div class="auth-foot">
+        {% if mode == 'signup' %}
+          <span>Already provisioned?</span><a href="/login">Sign in</a>
+        {% else %}
+          <span>New operator?</span><a href="/signup">Create account</a>
+        {% endif %}
+      </div>
+    </div>
+  </section>
 </div>
+<script>""" + _UI_SCRIPT + """</script>
 </body>
 </html>"""
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Dashboard · Android Backup Vault</title>
+""" + _UI_HEAD + """
+<title>Overview · PixelVault</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f1f5f9;color:#0f172a;min-height:100vh}
-.topbar{background:#0f172a;color:#fff;padding:14px 28px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;box-shadow:0 2px 10px rgba(0,0,0,.1)}
-.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:1.05rem}
-.logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#2563eb,#0d9488);display:flex;align-items:center;justify-content:center;font-size:.82rem;font-weight:800}
-.navlinks{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.navbtn{padding:7px 13px;border-radius:7px;font-size:.82rem;font-weight:600;text-decoration:none;color:#e2e8f0;background:rgba(255,255,255,.08);transition:background .15s}
-.navbtn:hover{background:rgba(255,255,255,.16);color:#fff}
-.navbtn.primary{background:#2563eb;color:#fff}
-.navbtn.danger{background:#dc2626;color:#fff;border:none;cursor:pointer}
-.wrap{max-width:1280px;margin:0 auto;padding:24px 24px 48px}
-.banner{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;padding:12px 16px;border-radius:10px;font-size:.88rem;font-weight:600;margin-bottom:18px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:20px}
-.stat{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-.stat .lbl{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:#64748b;font-weight:700}
-.stat .val{font-size:1.7rem;font-weight:800;color:#0f172a;margin-top:4px}
-.cmd-card{background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:18px 20px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-.cmd-card h3{font-size:.92rem;font-weight:700;margin-bottom:4px}
-.cmd-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
-.cmd-box{flex:1;min-width:220px;background:#0f172a;color:#e2e8f0;border-radius:8px;padding:10px 12px;font-size:.78rem;overflow-x:auto;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:8px;font-size:.83rem;font-weight:600;text-decoration:none;border:none;cursor:pointer;transition:opacity .15s}
-.btn:hover{opacity:.9}
-.btn-blue{background:#2563eb;color:#fff}
-.btn-teal{background:#0d9488;color:#fff}
-.btn-slate{background:#fff;color:#334155;border:1px solid #cbd5e1}
-.btn-red{background:#dc2626;color:#fff}
-.toolbar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:14px}
-.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;box-shadow:0 1px 3px rgba(0,0,0,.04);display:flex;flex-direction:column;justify-content:space-between}
-.card h3{font-size:.9rem;font-weight:700;margin-bottom:6px;color:#0f172a;text-transform:capitalize}
-.card .cnt{font-size:1.65rem;font-weight:800;color:#2563eb;line-height:1}
-.card .sz{font-size:.78rem;color:#64748b;margin-top:4px}
-.card .recent{font-size:.73rem;color:#64748b;margin-top:10px;border-top:1px solid #f1f5f9;padding-top:8px}
-.card .recent li{list-style:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:2px 0}
-.card .foot{display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:8px;border-top:1px solid #f1f5f9;font-size:.76rem}
-.modal{display:none;position:fixed;inset:0;background:rgba(15,23,42,.65);align-items:center;justify-content:center;z-index:50;padding:20px}
-.modal.open{display:flex}
-.modal-box{background:#fff;border-radius:14px;padding:24px;max-width:420px;width:100%;box-shadow:0 20px 40px rgba(0,0,0,.25)}
-.modal-box h3{font-size:1.1rem;margin-bottom:8px;color:#b91c1c}
-.modal-box p{font-size:.86rem;color:#475569;line-height:1.5;margin-bottom:18px}
-.modal-actions{display:flex;gap:10px;justify-content:flex-end}
-footer{margin-top:36px;font-size:.76rem;color:#64748b;text-align:center}
+""" + _UI_CSS + """
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px}
+.page-head h1{font-size:1.5rem;font-weight:600;letter-spacing:-0.025em}
+.page-head p{font-size:.84rem;color:var(--text-secondary);margin-top:3px}
+.sync-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:5px 10px;border-radius:999px;border:1px solid var(--border);
+  background:var(--bg-subtle);font-size:.74rem;color:var(--text-secondary);
+}
+
+.banner{
+  display:flex;align-items:center;gap:10px;
+  padding:12px 16px;border-radius:var(--radius-md);
+  border:1px solid var(--border-strong);background:var(--bg-muted);
+  font-size:.84rem;font-weight:500;margin-bottom:20px;
+}
+
+/* Full-width KPI Grid */
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:18px}
+.stat{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);padding:18px 20px;
+  box-shadow:var(--shadow-sm);transition:border-color .15s;
+}
+.stat:hover{border-color:var(--border-strong)}
+.stat-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.stat-lbl{font-size:.74rem;font-weight:500;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em}
+.stat-val{font-size:1.65rem;font-weight:600;letter-spacing:-0.025em;line-height:1.1}
+.stat-sub{font-size:.75rem;color:var(--text-secondary);margin-top:6px}
+
+/* Full-width 2-Column Workspace Row */
+.split-row{display:grid;grid-template-columns:1.15fr 1fr;gap:14px;margin-bottom:22px}
+.panel{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);padding:20px;
+  box-shadow:var(--shadow-sm);min-width:0;
+}
+.panel-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+.panel-title{font-size:.9rem;font-weight:600;letter-spacing:-0.01em;display:flex;align-items:center;gap:8px}
+.panel-sub{font-size:.78rem;color:var(--text-muted)}
+
+.dist-bar{
+  height:10px;border-radius:999px;background:var(--bg-muted);
+  overflow:hidden;display:flex;gap:2px;margin-bottom:14px;
+}
+.dist-seg{height:100%;transition:opacity .15s;min-width:4px}
+.dist-seg:hover{opacity:.75}
+.dist-legend{display:flex;flex-wrap:wrap;gap:14px}
+.legend-item{display:flex;align-items:center;gap:6px;font-size:.76rem;color:var(--text-secondary)}
+.legend-swatch{width:8px;height:8px;border-radius:2px}
+
+/* CLI Card */
+.cmd-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
+.cmd-box{
+  flex:1;min-width:200px;background:var(--code-bg);color:var(--code-fg);
+  border:1px solid var(--border);border-radius:var(--radius-sm);
+  padding:9px 12px;font-size:.76rem;font-family:var(--font-mono);
+  overflow-x:auto;white-space:nowrap;
+}
+
+/* Category Section */
+.section-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin:24px 0 14px}
+.section-bar h2{font-size:1.02rem;font-weight:600;letter-spacing:-0.015em}
+.filter-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.seg-ctrl{display:inline-flex;padding:2px;border-radius:var(--radius-sm);background:var(--bg-muted);border:1px solid var(--border)}
+.seg-btn{
+  padding:4px 10px;border:none;background:transparent;color:var(--text-secondary);
+  font-size:.76rem;font-weight:500;border-radius:4px;cursor:pointer;
+}
+.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
+
+.cat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.cat-card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);padding:18px;
+  display:flex;flex-direction:column;justify-content:space-between;
+  transition:border-color .15s,transform .15s,box-shadow .15s;
+}
+.cat-card:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-md)}
+.cat-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.cat-name{display:flex;align-items:center;gap:8px;font-size:.86rem;font-weight:600;text-transform:capitalize}
+.cat-icon{
+  width:28px;height:28px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--bg-subtle);
+  display:flex;align-items:center;justify-content:center;color:var(--text-secondary);
+}
+.cat-metrics{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px}
+.cat-cnt{font-size:1.5rem;font-weight:600;letter-spacing:-0.02em}
+.cat-sz{font-size:.76rem;color:var(--text-muted);font-family:var(--font-mono)}
+.prog-track{height:3px;background:var(--bg-muted);border-radius:999px;overflow:hidden;margin-bottom:12px}
+.prog-fill{height:100%;background:var(--text);border-radius:999px}
+.recent-list{border-top:1px solid var(--border);padding-top:10px;margin-top:4px;min-height:54px}
+.recent-list li{
+  list-style:none;font-family:var(--font-mono);font-size:.72rem;
+  color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:2px 0;
+}
+.cat-foot{
+  display:flex;align-items:center;justify-content:space-between;
+  margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:.76rem;
+}
+.cat-link{display:inline-flex;align-items:center;gap:4px;font-weight:500;color:var(--text-secondary);transition:color .12s}
+.cat-link:hover{color:var(--text)}
+
+footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:.75rem;color:var(--text-muted)}
+
+@media(max-width:1180px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.split-row{grid-template-columns:1fr}}
+@media(max-width:560px){.stats{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <div class="logo">AB</div>
-    <span>Android Backup Vault</span>
-  </div>
-  <nav class="navlinks">
-    <a class="navbtn primary" href="/viewer">All Data &amp; Recovery</a>
-    <a class="navbtn" href="/files">Media Gallery</a>
-    <a class="navbtn" href="/report">JSON Report</a>
-    <a class="navbtn" href="/download/zip" style="background:#059669;color:#fff">⬇ Download All ZIP</a>
-    <button class="navbtn danger" onclick="document.getElementById('delModal').classList.add('open')">🗑 Delete All Data</button>
-    <a class="navbtn" href="/logout">Sign Out ({{ username }})</a>
-  </nav>
-</header>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Overview</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/download/zip" data-tooltip="Download full archive">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          <span>Export ZIP</span>
+        </a>
+        <div class="dropdown" id="acctMenu">
+          <button type="button" class="btn btn-primary" onclick="document.getElementById('acctMenu').classList.toggle('open')">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span>{{ username }}</span>
+            <svg class="icon" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="dropdown-menu">
+            <div class="dropdown-header">
+              <div class="name">{{ username }}</div>
+              <div class="role mono">{{ user_id }}</div>
+            </div>
+            <form method="POST" action="/account/rotate-token" style="margin:0">
+              <button type="submit" class="dropdown-item">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                <span>Rotate Backup Token</span>
+              </button>
+            </form>
+            <button type="button" class="dropdown-item" onclick="document.getElementById('acctMenu').classList.remove('open');document.getElementById('delModal').classList.add('open')">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+              <span>Purge All Vault Data</span>
+            </button>
+            <div class="dropdown-divider"></div>
+            <a class="dropdown-item" href="/logout">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+              <span>Sign Out</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </header>
 
-<main class="wrap">
-  {% if deleted %}
-  <div class="banner">✓ All backed-up files, recovered media, and reports for {{ username }} have been permanently deleted.</div>
-  {% endif %}
+    <main class="app-content">
+      <div class="page-head">
+        <div>
+          <h1>Security &amp; Backup Overview</h1>
+          <p>Isolated endpoint acquisition, SHA-256 verification, and forensic recovery telemetry.</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="sync-pill"><span class="pulse-dot"></span><span>Session live</span></span>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="location.reload()">
+            <svg class="icon" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
 
-  <div class="stats">
-    <div class="stat"><div class="lbl">Account</div><div class="val" style="font-size:1.25rem">{{ username }}</div></div>
-    <div class="stat"><div class="lbl">Total Files</div><div class="val">{{ grand_count }}</div></div>
-    <div class="stat"><div class="lbl">Storage Used</div><div class="val">{{ grand_mb }} MB</div></div>
-    <div class="stat"><div class="lbl">Active Categories</div><div class="val">{{ groups.values()|selectattr('count','gt',0)|list|length }}</div></div>
-  </div>
-
-  <div class="cmd-card">
-    <h3>Termux Quick-Backup Command</h3>
-    <p style="font-size:.8rem;color:#64748b">Run this in Termux on your Android phone, or flash <code>BACKUP_TOKEN="{{ backup_token }}"</code> to your ESP32.</p>
-    <div class="cmd-row">
-      <code id="cmd" class="cmd-box">SERVER_URL="{{ server_url }}" BACKUP_TOKEN="{{ backup_token }}" bash &lt;(curl -fsSL -H "ngrok-skip-browser-warning: true" "{{ server_url }}/payloads/backup.sh") --menu</code>
-      <button class="btn btn-blue" onclick="navigator.clipboard.writeText(document.getElementById('cmd').innerText);this.innerText='Copied!'">Copy</button>
-      <form method="POST" action="/account/rotate-token" style="margin:0"><button type="submit" class="btn btn-slate">Rotate Token</button></form>
-    </div>
-  </div>
-
-  <div class="toolbar">
-    <h2 style="font-size:1.05rem;font-weight:700">Backup &amp; Recovery Categories</h2>
-    <span style="font-size:.78rem;color:#64748b">Auto-refreshes every 20s</span>
-  </div>
-
-  <div class="grid">
-  {% for subdir, info in groups.items() %}
-  <div class="card">
-    <div>
-      <h3><a href="/viewer?category={{ subdir }}" style="color:inherit;text-decoration:none">{{ subdir.replace('_', ' ') }}</a></h3>
-      <div class="cnt">{{ info.count }}</div>
-      <div class="sz">{{ info.size_mb }} MB</div>
-      {% if info.files %}
-      <ul class="recent">
-        {% for f in info.files[:4] %}
-        <li title="{{ f }}">{{ f }}</li>
-        {% endfor %}
-      </ul>
+      {% if deleted %}
+      <div class="banner">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        <span>All backed-up artifacts, recovered media, and reports for {{ username }} have been permanently purged.</span>
+      </div>
       {% endif %}
-    </div>
-    <div class="foot">
-      <a href="/viewer?category={{ subdir }}" style="color:#0d9488;text-decoration:none;font-weight:600">Open Viewer →</a>
-      {% if info.count > 0 %}
-      <a href="/download/zip?category={{ subdir }}" style="color:#2563eb;text-decoration:none;font-weight:600">⬇ ZIP</a>
-      {% endif %}
-    </div>
-  </div>
-  {% endfor %}
-  </div>
 
-  <footer>Signed in as <strong>{{ username }}</strong> · Private isolated storage · SHA-256 verified</footer>
-</main>
+      {% set active_cats = groups.values()|selectattr('count','gt',0)|list|length %}
+      <section class="stats">
+        <div class="stat">
+          <div class="stat-top"><span class="stat-lbl">Vault Identity</span><svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/></svg></div>
+          <div class="stat-val" style="font-size:1.35rem">{{ username }}</div>
+          <div class="stat-sub mono">{{ user_id }}</div>
+        </div>
+        <div class="stat">
+          <div class="stat-top"><span class="stat-lbl">Total Artifacts</span><svg class="icon" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+          <div class="stat-val tabular">{{ grand_count }}</div>
+          <div class="stat-sub">SHA-256 deduplicated</div>
+        </div>
+        <div class="stat">
+          <div class="stat-top"><span class="stat-lbl">Storage Footprint</span><svg class="icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg></div>
+          <div class="stat-val tabular">{{ grand_mb }} MB</div>
+          <div class="stat-sub">Isolated user directory</div>
+        </div>
+        <div class="stat">
+          <div class="stat-top"><span class="stat-lbl">Active Channels</span><svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></div>
+          <div class="stat-val tabular">{{ active_cats }} <span style="font-size:.95rem;color:var(--text-muted);font-weight:500">/ {{ groups|length }}</span></div>
+          <div class="stat-sub">Populated data categories</div>
+        </div>
+      </section>
+
+      <section class="split-row">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24"><line x1="18" x2="18" y1="20" y2="10"/><line x1="12" x2="12" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="14"/></svg>
+              <span>Artifact Distribution</span>
+            </div>
+            <span class="panel-sub tabular">{{ active_cats }} active categories</span>
+          </div>
+          {% if grand_count > 0 %}
+            <div class="dist-bar">
+              {% set shades = ['var(--text)', 'var(--text-secondary)', 'var(--text-muted)', 'var(--border-strong)'] %}
+              {% for subdir, info in groups.items() if info.count > 0 %}
+                {% set pct = ((info.count / grand_count) * 100)|round(1) %}
+                <div class="dist-seg" style="width:{{ pct }}%;background:{{ shades[loop.index0 % 4] }}" data-tooltip="{{ subdir }}: {{ info.count }} files ({{ pct }}%)"></div>
+              {% endfor %}
+            </div>
+            <div class="dist-legend">
+              {% for subdir, info in groups.items() if info.count > 0 %}
+                {% if loop.index <= 8 %}
+                <div class="legend-item">
+                  <span class="legend-swatch" style="background:{{ shades[loop.index0 % 4] }}"></span>
+                  <span>{{ subdir.replace('_', ' ') }}</span>
+                  <span class="mono tabular" style="color:var(--text-muted)">{{ info.count }}</span>
+                </div>
+                {% endif %}
+              {% endfor %}
+            </div>
+          {% else %}
+            <p style="font-size:.82rem;color:var(--text-muted);padding:12px 0">No artifacts uploaded yet. Run the acquisition command to populate distribution telemetry.</p>
+          {% endif %}
+        </div>
+
+        <div class="panel">
+          <div class="panel-head" style="margin-bottom:6px">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Endpoint Acquisition Command</span>
+            </div>
+            <span class="panel-sub">Termux / ESP32</span>
+          </div>
+          <p style="font-size:.78rem;color:var(--text-secondary)">Run this in Termux, or flash the same URL and token to the ESP32 trigger. The token stays hidden until you reveal it.</p>
+          <div class="cmd-row">
+            <code id="cmd" class="cmd-box"></code>
+            <button type="button" class="btn btn-secondary" id="revealBtn" onclick="toggleToken()">
+              <span>Show token</span>
+            </button>
+            <button type="button" class="btn btn-primary" onclick="copyCommand()">
+              <svg class="icon" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+              <span>Copy</span>
+            </button>
+            <form method="POST" action="/account/rotate-token" style="margin:0">
+              <button type="submit" class="btn btn-secondary" data-tooltip="Invalidate old token">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                <span>Rotate</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <div class="section-bar">
+        <h2>Backup &amp; Recovery Categories</h2>
+        <div class="filter-group">
+          <input id="catSearch" class="input" type="search" placeholder="Filter categories…" oninput="filterCats()" style="height:32px;width:220px">
+          <div class="seg-ctrl">
+            <button type="button" class="seg-btn active" id="btnAll" onclick="setCatMode('all')">All</button>
+            <button type="button" class="seg-btn" id="btnActive" onclick="setCatMode('active')">Active Only</button>
+          </div>
+        </div>
+      </div>
+
+      <section class="cat-grid" id="catGrid">
+      {% for subdir, info in groups.items() %}
+      {% set pct = ((info.count / grand_count) * 100)|round(1) if grand_count > 0 else 0 %}
+      <div class="cat-card" data-name="{{ subdir|lower }}" data-count="{{ info.count }}">
+        <div>
+          <div class="cat-top">
+            <a class="cat-name" href="/viewer?category={{ subdir }}">
+              <span class="cat-icon">
+                {% if 'recovery' in subdir %}
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                {% elif 'video' in subdir %}
+                  <svg class="icon" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2" ry="2"/></svg>
+                {% elif 'camera' in subdir or 'picture' in subdir or 'screenshot' in subdir or 'wallpaper' in subdir %}
+                  <svg class="icon" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                {% elif 'audio' in subdir or 'ringtone' in subdir %}
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                {% elif 'contact' in subdir or 'sms' in subdir or 'call' in subdir or 'whatsapp' in subdir or 'telegram' in subdir %}
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                {% else %}
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+                {% endif %}
+              </span>
+              <span>{{ subdir.replace('_', ' ') }}</span>
+            </a>
+            <span class="mono" style="font-size:.7rem;color:var(--text-muted)">{{ pct }}%</span>
+          </div>
+          <div class="cat-metrics">
+            <div class="cat-cnt tabular">{{ info.count }}</div>
+            <div class="cat-sz">{{ info.size_mb }} MB</div>
+          </div>
+          <div class="prog-track"><div class="prog-fill" style="width:{{ pct }}%"></div></div>
+          <ul class="recent-list">
+            {% if info.files %}
+              {% for f in info.files[:3] %}<li title="{{ f }}">{{ f }}</li>{% endfor %}
+            {% else %}
+              <li style="font-family:var(--font-sans);font-style:italic">No artifacts recorded</li>
+            {% endif %}
+          </ul>
+        </div>
+        <div class="cat-foot">
+          <a class="cat-link" href="/viewer?category={{ subdir }}">
+            <span>Inspect</span>
+            <svg class="icon" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </a>
+          {% if info.count > 0 %}
+          <a class="cat-link" href="/download/zip?category={{ subdir }}">
+            <svg class="icon" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+            <span>ZIP</span>
+          </a>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+      </section>
+
+      {% if activity %}
+      <section class="panel" style="margin-top:24px">
+        <div class="panel-head">
+          <div class="panel-title">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>Recent Vault Activity</span>
+          </div>
+          <span class="panel-sub mono">{{ user_id }}</span>
+        </div>
+        <div style="overflow-x:auto">
+          <table style="width:100%;border-collapse:collapse;font-size:.79rem">
+            <thead>
+              <tr style="border-bottom:1px solid var(--border);color:var(--text-muted);text-align:left">
+                <th style="padding:8px 10px;font-weight:600">Timestamp</th>
+                <th style="padding:8px 10px;font-weight:600">Event</th>
+                <th style="padding:8px 10px;font-weight:600">Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for ev in activity %}
+              <tr style="border-bottom:1px solid var(--border)">
+                <td class="mono" style="padding:8px 10px;color:var(--text-muted);white-space:nowrap">{{ ev.timestamp[:19].replace('T', ' ') }} UTC</td>
+                <td class="mono" style="padding:8px 10px;font-weight:500">{{ ev.action }}</td>
+                <td class="mono" style="padding:8px 10px;color:var(--text-secondary)">{{ ev.detail }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      {% endif %}
+
+      <footer>
+        <span>Signed in as <strong>{{ username }}</strong> ({{ user_id }})</span>
+        <span>PixelVault Security Architecture · SHA-256 Integrity Verified</span>
+      </footer>
+    </main>
+  </div>
+</div>
 
 <div id="delModal" class="modal" onclick="if(event.target===this)this.classList.remove('open')">
   <div class="modal-box">
-    <h3>Delete All Backed-Up Data?</h3>
-    <p>This will permanently delete all backed-up files, photos, videos, contacts, SMS, call logs, recovered media, and reports for <strong>{{ username }}</strong>. This action cannot be undone.</p>
+    <div class="modal-head">
+      <svg class="icon" style="width:18px;height:18px" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg>
+      <h3>Purge All Vault Data?</h3>
+    </div>
+    <p>This will permanently erase all backed-up files, media, contacts, SMS, call logs, recovered artifacts, and audit reports for <strong>{{ username }}</strong>. This operation is irreversible.</p>
     <div class="modal-actions">
-      <button type="button" class="btn btn-slate" onclick="document.getElementById('delModal').classList.remove('open')">Cancel</button>
+      <button type="button" class="btn btn-secondary" onclick="document.getElementById('delModal').classList.remove('open')">Cancel</button>
       <form method="POST" action="/account/delete-all" style="margin:0">
-        <button type="submit" class="btn btn-red">Yes, Delete Everything</button>
+        <button type="submit" class="btn btn-primary">Confirm Purge</button>
       </form>
     </div>
   </div>
 </div>
 
-<script>setTimeout(()=>location.reload(),20000)</script>
+<div id="pvToast" class="toast"></div>
+
+<script>
+""" + _UI_SCRIPT + """
+function toggleAppSidebar(){
+  document.getElementById('appSidebar').classList.toggle('open');
+  document.getElementById('sbBackdrop').classList.toggle('open');
+}
+var catMode = 'all';
+function setCatMode(m){
+  catMode = m;
+  document.getElementById('btnAll').classList.toggle('active', m==='all');
+  document.getElementById('btnActive').classList.toggle('active', m==='active');
+  filterCats();
+}
+function filterCats(){
+  var q = document.getElementById('catSearch').value.toLowerCase();
+  document.querySelectorAll('.cat-card').forEach(function(el){
+    var matchName = el.dataset.name.includes(q);
+    var matchCount = catMode === 'all' || parseInt(el.dataset.count, 10) > 0;
+    el.style.display = (matchName && matchCount) ? '' : 'none';
+  });
+}
+var SERVER_URL = {{ server_url|tojson }};
+var BACKUP_TOKEN = {{ backup_token|tojson }};
+var tokenVisible = false;
+function commandText(reveal){
+  var token = reveal ? BACKUP_TOKEN : '••••••••••••';
+  return 'SERVER_URL="' + SERVER_URL + '" BACKUP_TOKEN="' + token + '" bash <(curl -fsSL -H "ngrok-skip-browser-warning: true" "' + SERVER_URL + '/payloads/backup.sh") --menu';
+}
+function paintCmd(){
+  var el = document.getElementById('cmd');
+  if(el) el.textContent = commandText(tokenVisible);
+}
+function toggleToken(){
+  tokenVisible = !tokenVisible;
+  var label = document.querySelector('#revealBtn span');
+  if(label) label.textContent = tokenVisible ? 'Hide token' : 'Show token';
+  paintCmd();
+}
+function copyCommand(){
+  navigator.clipboard.writeText(commandText(true)).then(function(){
+    showToast('Command copied with token');
+  });
+}
+paintCmd();
+</script>
 </body>
 </html>"""
 
 GALLERY_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Media Gallery · Android Backup Vault</title>
+""" + _UI_HEAD + """
+<title>Media Gallery · PixelVault</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f1f5f9;color:#0f172a}
-.topbar{background:#0f172a;color:#fff;padding:14px 28px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
-.navbtn{padding:7px 13px;border-radius:7px;font-size:.82rem;font-weight:600;text-decoration:none;color:#e2e8f0;background:rgba(255,255,255,.08)}
-.navbtn:hover{background:rgba(255,255,255,.16)}
-.wrap{max-width:1280px;margin:0 auto;padding:24px}
-.badge{background:#e2e8f0;border-radius:20px;padding:4px 12px;font-size:.8rem;color:#334155;font-weight:600}
-h2{font-size:1rem;margin:24px 0 10px;border-bottom:1px solid #cbd5e1;padding-bottom:6px;text-transform:capitalize}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:12px}
-.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-.card img,.card video{width:100%;height:145px;object-fit:cover;display:block;background:#0f172a}
-.card .meta{padding:7px 10px;font-size:.73rem;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card a.dl{display:block;font-size:.75rem;padding:0 10px 9px;color:#2563eb;text-decoration:none;font-weight:600}
-.empty{color:#64748b;font-size:.9rem;margin-top:40px;text-align:center;background:#fff;padding:40px;border-radius:12px;border:1px dashed #cbd5e1}
+""" + _UI_CSS + """
+.wrap{max-width:1280px;margin:0 auto;padding:28px 24px 56px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px}
+.page-head h1{font-size:1.45rem;font-weight:600;letter-spacing:-0.025em}
+.page-head p{font-size:.84rem;color:var(--text-secondary);margin-top:3px}
+.meta-pills{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill-badge{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:4px 10px;border-radius:999px;border:1px solid var(--border);
+  background:var(--bg-subtle);font-size:.76rem;font-weight:500;color:var(--text-secondary);
+}
+.toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:22px}
+.seg-ctrl{display:inline-flex;padding:2px;border-radius:var(--radius-sm);background:var(--bg-muted);border:1px solid var(--border)}
+.seg-btn{
+  padding:5px 12px;border:none;background:transparent;color:var(--text-secondary);
+  font-size:.78rem;font-weight:500;border-radius:4px;cursor:pointer;
+}
+.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
+
+.group-head{
+  display:flex;align-items:center;justify-content:space-between;
+  margin:28px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--border);
+}
+.group-head h2{font-size:.95rem;font-weight:600;text-transform:capitalize;letter-spacing:-0.01em}
+.group-head span{font-size:.76rem;color:var(--text-muted);font-family:var(--font-mono)}
+
+.m-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.m-card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);overflow:hidden;
+  transition:border-color .15s,transform .15s,box-shadow .15s;
+}
+.m-card:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-md)}
+.m-thumb{position:relative;height:152px;background:var(--bg-muted);overflow:hidden}
+.m-thumb img,.m-thumb video{width:100%;height:100%;object-fit:cover;display:block;cursor:pointer;transition:transform .25s ease}
+.m-card:hover .m-thumb img{transform:scale(1.03)}
+.m-thumb .doc-ph{height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted)}
+.m-body{padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--border)}
+.m-name{font-size:.74rem;font-family:var(--font-mono);color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m-dl{
+  width:26px;height:26px;border-radius:4px;display:flex;align-items:center;justify-content:center;
+  color:var(--text-secondary);flex-shrink:0;transition:background-color .12s,color .12s;
+}
+.m-dl:hover{background:var(--bg-muted);color:var(--text)}
+
+.empty{
+  padding:56px 24px;text-align:center;
+  border:1px dashed var(--border-strong);border-radius:var(--radius-lg);
+  background:var(--bg-subtle);color:var(--text-secondary);
+}
+.empty svg{width:28px;height:28px;margin-bottom:10px;color:var(--text-muted)}
+.lightbox img{max-width:92vw;max-height:86vh;border-radius:var(--radius-md);border:1px solid var(--border)}
+.mobile-nav{display:none;gap:6px;padding:10px 16px;border-bottom:1px solid var(--border);background:var(--bg-subtle);overflow-x:auto}
+@media(max-width:860px){.mobile-nav{display:flex}}
+@media(max-width:560px){.wrap{padding:20px 16px 40px}}
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div style="font-weight:700;font-size:1.05rem">Media &amp; Recovery Gallery</div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-    <a class="navbtn" href="/">← Dashboard</a>
-    <a class="navbtn" href="/viewer" style="background:#0d9488;color:#fff">All Data Viewer</a>
-    <a class="navbtn" href="/report">JSON Report</a>
-  </div>
-</header>
-<main class="wrap">
-  <div style="display:flex;gap:10px;margin-bottom:14px">
-    <span class="badge">{{ total }} files</span>
-    <span class="badge">{{ total_mb }} MB</span>
-  </div>
-{% if groups %}
-  {% for cat, files in groups.items() %}
-  <h2>{{ cat.replace('_', ' ') }} &mdash; {{ files|length }} files</h2>
-  <div class="grid">
-    {% for fname in files %}
-    {% set ext = fname.rsplit('.',1)[-1].lower() %}
-    <div class="card">
-      {% if ext in ['jpg','jpeg','png','webp','gif','bmp','tiff','tif','heic'] %}
-      <a href="/download/{{ cat }}/{{ fname }}" target="_blank">
-        <img src="/download/{{ cat }}/{{ fname }}" alt="{{ fname }}" loading="lazy">
-      </a>
-      {% elif ext in ['mp4','mov','avi','mkv','3gp','m4v','webm'] %}
-      <video controls preload="metadata">
-        <source src="/download/{{ cat }}/{{ fname }}">
-      </video>
-      {% else %}
-      <div style="height:145px;display:flex;align-items:center;justify-content:center;font-size:2rem;background:#f1f5f9">📄</div>
-      {% endif %}
-      <div class="meta" title="{{ fname }}">{{ fname }}</div>
-      <a class="dl" href="/download/{{ cat }}/{{ fname }}" download>⬇ Download</a>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Media Gallery</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/download/zip">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          <span>Export ZIP</span>
+        </a>
+      </div>
+    </header>
+    <main class="app-content">
+  <div class="page-head">
+    <div>
+      <h1>Media &amp; Recovery Gallery</h1>
+      <p>Visual artifacts and recovered media streams across all indexed folders.</p>
     </div>
-    {% endfor %}
+    <div class="meta-pills">
+      <span class="pill-badge tabular">{{ total }} artifacts</span>
+      <span class="pill-badge tabular">{{ total_mb }} MB</span>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <input id="gSearch" class="input" type="search" placeholder="Search filename…" oninput="filterGallery()" style="width:260px;max-width:100%">
+    <div class="seg-ctrl">
+      <button type="button" class="seg-btn active" onclick="setMediaType('all', this)">All</button>
+      <button type="button" class="seg-btn" onclick="setMediaType('image', this)">Images</button>
+      <button type="button" class="seg-btn" onclick="setMediaType('video', this)">Video</button>
+    </div>
+  </div>
+
+{% if media %}
+  {% for cat, files in media.items() %}
+  <div class="group-section">
+    <div class="group-head">
+      <h2>{{ cat.replace('_', ' ') }}</h2>
+      <span>{{ files|length }} items</span>
+    </div>
+    <div class="m-grid">
+      {% for fname in files %}
+      {% set ext = fname.rsplit('.',1)[-1].lower() %}
+      {% set mtype = 'image' if ext in ['jpg','jpeg','png','webp','gif','bmp','tiff','tif','heic'] else ('video' if ext in ['mp4','mov','avi','mkv','3gp','m4v','webm'] else 'other') %}
+      <div class="m-card" data-name="{{ fname|lower }}" data-type="{{ mtype }}">
+        <div class="m-thumb">
+          {% if mtype == 'image' %}
+          <img src="/download/{{ cat }}/{{ fname }}" alt="{{ fname }}" loading="lazy" onclick="openLightbox('/download/{{ cat }}/{{ fname }}')">
+          {% elif mtype == 'video' %}
+          <video controls preload="metadata">
+            <source src="/download/{{ cat }}/{{ fname }}">
+          </video>
+          {% else %}
+          <div class="doc-ph">
+            <svg class="icon" style="width:26px;height:26px" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+          </div>
+          {% endif %}
+        </div>
+        <div class="m-body">
+          <span class="m-name" title="{{ fname }}">{{ fname }}</span>
+          <a class="m-dl" href="/download/{{ cat }}/{{ fname }}" download data-tooltip="Download">
+            <svg class="icon" style="width:14px;height:14px" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          </a>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
   </div>
   {% endfor %}
 {% else %}
-<p class="empty">No media received yet.</p>
+  <div class="empty">
+    <svg class="icon" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+    <p style="font-weight:500;color:var(--text)">No media artifacts received yet</p>
+    <p style="font-size:.82rem;margin-top:4px">Run an acquisition from your Android endpoint to populate this gallery.</p>
+  </div>
 {% endif %}
-</main>
-<script>setTimeout(()=>location.reload(),15000)</script>
+    </main>
+  </div>
+</div>
+
+<div id="imgModal" class="modal lightbox" onclick="this.classList.remove('open')">
+  <img id="modalImg" src="" alt="">
+</div>
+
+<script>
+""" + _UI_SCRIPT + """
+var mediaFilter = 'all';
+function openLightbox(src){
+  document.getElementById('modalImg').src = src;
+  document.getElementById('imgModal').classList.add('open');
+}
+function setMediaType(t, btn){
+  mediaFilter = t;
+  btn.parentElement.querySelectorAll('.seg-btn').forEach(function(b){ b.classList.remove('active'); });
+  btn.classList.add('active');
+  filterGallery();
+}
+function filterGallery(){
+  var q = document.getElementById('gSearch').value.toLowerCase();
+  document.querySelectorAll('.group-section').forEach(function(sec){
+    var vis = 0;
+    sec.querySelectorAll('.m-card').forEach(function(c){
+      var ok = c.dataset.name.includes(q) && (mediaFilter === 'all' || c.dataset.type === mediaFilter);
+      c.style.display = ok ? '' : 'none';
+      if(ok) vis++;
+    });
+    sec.style.display = vis > 0 ? '' : 'none';
+  });
+}
+</script>
 </body>
 </html>"""
 
 VIEWER_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Backup &amp; Recovery Viewer</title>
+""" + _UI_HEAD + """
+<title>Data Explorer · PixelVault</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,"Segoe UI",system-ui,sans-serif;background:#f7f8fa;color:#1f2328;display:flex;min-height:100vh}
-.side{width:250px;background:#fff;border-right:1px solid #e5e7eb;padding:18px 14px;flex-shrink:0;overflow-y:auto}
-.side h2{font-size:1rem;margin-bottom:4px}
-.side .user{font-size:.76rem;color:#57606a;margin-bottom:14px}
-.sec{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;margin:14px 0 6px;font-weight:700}
-.nav{display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-radius:6px;text-decoration:none;color:#374151;font-size:.82rem;margin-bottom:2px}
-.nav:hover{background:#f3f4f6}
-.nav.active{background:#e0f2fe;color:#0369a1;font-weight:700}
-.nav .pill{background:#e5e7eb;border-radius:10px;padding:1px 7px;font-size:.7rem;color:#4b5563}
-.nav.active .pill{background:#bae6fd;color:#0369a1}
-.main{flex:1;padding:24px 28px;min-width:0}
-.topbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:18px}
-.btn{display:inline-block;padding:7px 14px;border-radius:6px;font-size:.82rem;font-weight:600;text-decoration:none;color:#fff;background:#3b82d4;border:none;cursor:pointer}
-.search{padding:8px 12px;border:1px solid #d1d5db;border-radius:7px;font-size:.85rem;width:260px;max-width:100%}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:12px}
-.card{background:#fff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden}
-.card img,.card video{width:100%;height:145px;object-fit:cover;display:block;background:#111;cursor:pointer}
-.card .audio-box{padding:14px 10px;background:#f9fafb}
-.card audio{width:100%}
-.card .meta{padding:8px 10px;font-size:.74rem;color:#57606a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card .actions{display:flex;justify-content:space-between;padding:0 10px 8px;font-size:.75rem}
-.card .actions a,.card .actions button{color:#3b82d4;text-decoration:none;background:none;border:none;cursor:pointer;font-size:.75rem;padding:0}
-table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;font-size:.8rem;margin-top:12px}
-th,td{padding:8px 10px;border-bottom:1px solid #f0f0f0;text-align:left;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-th{background:#f9fafb;font-weight:700;color:#374151}
-.json-box{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:14px;margin-top:14px;overflow-x:auto}
-.modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.8);align-items:center;justify-content:center;z-index:50;padding:24px}
-.modal.open{display:flex}
-.modal img{max-width:92vw;max-height:86vh;border-radius:8px}
-.empty{color:#57606a;padding:40px;text-align:center;background:#fff;border:1px dashed #d1d5db;border-radius:10px}
-@media(max-width:760px){body{flex-direction:column}.side{width:100%;border-right:none;border-bottom:1px solid #e5e7eb}}
+""" + _UI_CSS + """
+.shell{display:flex;min-height:calc(100vh - 56px)}
+.sidebar{
+  width:260px;flex-shrink:0;
+  background:var(--bg-subtle);border-right:1px solid var(--border);
+  padding:18px 12px;overflow-y:auto;
+  height:calc(100vh - 56px);position:sticky;top:56px;
+}
+.side-sec{
+  font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
+  color:var(--text-muted);padding:14px 10px 6px;
+}
+.side-sec:first-child{padding-top:4px}
+.side-link{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:7px 10px;border-radius:var(--radius-sm);
+  font-size:.81rem;font-weight:500;color:var(--text-secondary);
+  margin-bottom:2px;transition:background-color .12s,color .12s;
+}
+.side-link:hover{background:var(--bg-muted);color:var(--text)}
+.side-link.active{background:var(--accent);color:var(--accent-fg);font-weight:600}
+.side-link .pill{
+  font-family:var(--font-mono);font-size:.69rem;
+  padding:1px 6px;border-radius:999px;
+  background:var(--bg-muted);color:var(--text-muted);
+}
+.side-link.active .pill{background:rgba(128,128,128,0.28);color:var(--accent-fg)}
+
+.main{flex:1;min-width:0;padding:24px 28px 56px}
+.view-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:20px}
+.view-head h1{font-size:1.35rem;font-weight:600;letter-spacing:-0.02em;text-transform:capitalize}
+.view-head .sub{font-size:.8rem;color:var(--text-muted);margin-top:2px;font-family:var(--font-mono)}
+.view-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+.seg-ctrl{display:inline-flex;padding:2px;border-radius:var(--radius-sm);background:var(--bg-muted);border:1px solid var(--border)}
+.seg-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  padding:5px 9px;border:none;background:transparent;color:var(--text-secondary);
+  border-radius:4px;cursor:pointer;
+}
+.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
+
+/* File Grid */
+.f-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:14px}
+.f-card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);overflow:hidden;
+  transition:border-color .15s,transform .15s,box-shadow .15s;
+}
+.f-card:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-md)}
+.f-media{height:142px;background:var(--bg-muted);overflow:hidden;display:flex;align-items:center;justify-content:center}
+.f-media img,.f-media video{width:100%;height:100%;object-fit:cover;display:block;cursor:pointer}
+.f-media .audio-wrap{width:100%;padding:0 12px}
+.f-media audio{width:100%}
+.f-placeholder{
+  width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:6px;color:var(--text-secondary);cursor:pointer;
+}
+.f-placeholder span{font-size:.73rem;font-weight:500}
+.f-meta{padding:10px 12px 6px;font-size:.75rem;font-family:var(--font-mono);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.f-foot{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:0 12px 10px;font-size:.72rem;color:var(--text-muted);
+}
+.f-foot-acts{display:flex;align-items:center;gap:10px}
+.f-act{
+  background:none;border:none;color:var(--text-secondary);
+  font-size:.73rem;font-weight:500;cursor:pointer;padding:0;
+  display:inline-flex;align-items:center;gap:3px;
+}
+.f-act:hover{color:var(--text);text-decoration:underline;text-underline-offset:2px}
+
+/* Table View & JSON Table */
+.table-wrap{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);overflow:auto;box-shadow:var(--shadow-sm);
+}
+table{width:100%;border-collapse:collapse;font-size:.8rem}
+th,td{
+  padding:10px 14px;border-bottom:1px solid var(--border);
+  text-align:left;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+th{
+  background:var(--bg-subtle);font-size:.72rem;font-weight:600;
+  text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted);
+}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--surface-hover)}
+
+.json-panel{
+  margin-top:20px;background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);padding:18px;box-shadow:var(--shadow-sm);
+}
+.json-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;gap:10px;flex-wrap:wrap}
+.json-head strong{font-size:.86rem;font-family:var(--font-mono)}
+
+.empty{
+  padding:56px 24px;text-align:center;
+  border:1px dashed var(--border-strong);border-radius:var(--radius-lg);
+  background:var(--bg-subtle);color:var(--text-secondary);
+}
+.lightbox img{max-width:92vw;max-height:86vh;border-radius:var(--radius-md);border:1px solid var(--border)}
+.side-toggle{display:none}
+.side-backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:45}
+
+@media(max-width:860px){
+  .side-toggle{display:inline-flex}
+  .sidebar{
+    position:fixed;left:-270px;top:56px;z-index:48;
+    height:calc(100vh - 56px);transition:left .2s ease;
+  }
+  .sidebar.open{left:0}
+  .side-backdrop.open{display:block}
+  .main{padding:20px 16px 40px}
+}
 </style>
 </head>
 <body>
-<aside class="side">
-  <h2>Backup Explorer</h2>
-  <div class="user">Signed in as <strong>{{ username }}</strong></div>
-  <a class="btn" href="/" style="width:100%;text-align:center;margin-bottom:8px">← Dashboard</a>
-  {% for title, dirs in sections %}
-    <div class="sec">{{ title }}</div>
-    {% for sub in dirs %}
-      <a class="nav {{ 'active' if sub == selected else '' }}" href="/viewer?category={{ sub }}">
-        <span>{{ sub }}</span>
-        <span class="pill">{{ cat_counts.get(sub, 0) }}</span>
-      </a>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <button type="button" class="btn btn-secondary btn-icon side-toggle" onclick="toggleSidebar()" aria-label="Toggle categories">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Data Explorer</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/files">Gallery</a>
+      </div>
+    </header>
+    <div id="sideBackdrop" class="side-backdrop" onclick="toggleSidebar()"></div>
+
+<div class="shell">
+  <aside id="vSidebar" class="sidebar">
+    {% for title, dirs in sections %}
+      <div class="side-sec">{{ title }}</div>
+      {% for sub in dirs %}
+        <a class="side-link {{ 'active' if sub == selected else '' }}" href="/viewer?category={{ sub }}">
+          <span>{{ sub.replace('_', ' ') }}</span>
+          <span class="pill">{{ cat_counts.get(sub, 0) }}</span>
+        </a>
+      {% endfor %}
     {% endfor %}
-  {% endfor %}
-</aside>
+  </aside>
 
-<main class="main">
-  <div class="topbar">
-    <div>
-      <h1 style="font-size:1.25rem">{{ selected }}</h1>
-      <span style="font-size:.8rem;color:#57606a">{{ items|length }} item(s)</span>
+  <main class="main">
+    <div class="view-head">
+      <div>
+        <h1>{{ selected.replace('_', ' ') }}</h1>
+        <div class="sub">{{ items|length }} artifact(s) · /{{ selected }}</div>
+      </div>
+      <div class="view-actions">
+        <input id="filter" class="input" type="search" placeholder="Filter filename or records…" oninput="filterItems()" style="width:230px;max-width:100%">
+        <div class="seg-ctrl">
+          <button type="button" class="seg-btn active" id="vGridBtn" onclick="setView('grid')" data-tooltip="Grid view">
+            <svg class="icon" style="width:14px;height:14px" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+          </button>
+          <button type="button" class="seg-btn" id="vListBtn" onclick="setView('list')" data-tooltip="Table view">
+            <svg class="icon" style="width:14px;height:14px" viewBox="0 0 24 24"><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></svg>
+          </button>
+        </div>
+        {% if items %}
+        <a class="btn btn-primary" href="/download/zip?category={{ selected }}">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          <span>Category ZIP</span>
+        </a>
+        {% endif %}
+      </div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <input id="filter" class="search" type="search" placeholder="Filter by filename or record…" oninput="filterItems()">
-      {% if items %}
-      <a class="btn" href="/download/zip?category={{ selected }}" style="background:#065f46">⬇ Download Category ZIP</a>
-      {% endif %}
-    </div>
-  </div>
 
-  {% if items %}
-    <div class="grid" id="fileGrid">
-      {% for item in items %}
-        <div class="card file-item" data-name="{{ item.name|lower }}">
-          {% if item.ext in ['jpg','jpeg','png','webp','gif','bmp','tiff','tif','heic'] %}
-            <img src="/download/{{ selected }}/{{ item.name }}" alt="{{ item.name }}" loading="lazy" onclick="openModal('/download/{{ selected }}/{{ item.name }}')">
-          {% elif item.ext in ['mp4','mov','avi','mkv','3gp','m4v','webm'] %}
-            <video controls preload="metadata"><source src="/download/{{ selected }}/{{ item.name }}"></video>
-          {% elif item.ext in ['mp3','m4a','wav','flac','aac','ogg','opus','wma','amr','3ga','m4b'] %}
-            <div class="audio-box"><audio controls preload="none"><source src="/download/{{ selected }}/{{ item.name }}"></audio></div>
-          {% elif item.ext == 'json' %}
-            <div style="height:105px;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#eff6ff;color:#1d4ed8;cursor:pointer" onclick="loadJson('{{ selected }}/{{ item.name }}')">
-              <div style="font-size:1.8rem">📋</div>
-              <div style="font-size:.75rem;font-weight:600;margin-top:4px">Click to view records</div>
-            </div>
-          {% else %}
-            <div style="height:105px;display:flex;align-items:center;justify-content:center;font-size:2rem;background:#f3f4f6">📄</div>
-          {% endif %}
-          <div class="meta" title="{{ item.name }}">{{ item.name }}</div>
-          <div class="actions">
-            <span style="color:#6b7280">{{ item.size_kb }} KB</span>
-            {% if item.ext == 'json' %}
-              <button onclick="loadJson('{{ selected }}/{{ item.name }}')">Preview</button>
+    {% if items %}
+      <div class="f-grid" id="fileGrid">
+        {% for item in items %}
+        <div class="f-card file-item" data-name="{{ item.name|lower }}">
+          <div class="f-media">
+            {% if item.ext in ['jpg','jpeg','png','webp','gif','bmp','tiff','tif','heic'] %}
+              <img src="/download/{{ selected }}/{{ item.name }}" alt="{{ item.name }}" loading="lazy" onclick="openModal('/download/{{ selected }}/{{ item.name }}')">
+            {% elif item.ext in ['mp4','mov','avi','mkv','3gp','m4v','webm'] %}
+              <video controls preload="metadata"><source src="/download/{{ selected }}/{{ item.name }}"></video>
+            {% elif item.ext in ['mp3','m4a','wav','flac','aac','ogg','opus','wma','amr','3ga','m4b'] %}
+              <div class="audio-wrap"><audio controls preload="none"><source src="/download/{{ selected }}/{{ item.name }}"></audio></div>
+            {% elif item.ext == 'json' %}
+              <div class="f-placeholder" onclick="loadJson('{{ selected }}/{{ item.name }}')">
+                <svg class="icon" style="width:24px;height:24px" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="8" x2="16" y1="13" y2="13"/><line x1="8" x2="16" y1="17" y2="17"/></svg>
+                <span>Inspect JSON</span>
+              </div>
+            {% else %}
+              <div class="f-placeholder" style="cursor:default">
+                <svg class="icon" style="width:24px;height:24px" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span class="mono">.{{ item.ext or 'bin' }}</span>
+              </div>
             {% endif %}
-            <a href="/download/{{ selected }}/{{ item.name }}" download>⬇ Download</a>
+          </div>
+          <div class="f-meta" title="{{ item.name }}">{{ item.name }}</div>
+          <div class="f-foot">
+            <span class="mono tabular">{{ item.size_kb }} KB</span>
+            <div class="f-foot-acts">
+              {% if item.ext == 'json' %}
+              <button type="button" class="f-act" onclick="loadJson('{{ selected }}/{{ item.name }}')">Inspect</button>
+              {% endif %}
+              <a class="f-act" href="/download/{{ selected }}/{{ item.name }}" download>Download</a>
+            </div>
           </div>
         </div>
-      {% endfor %}
-    </div>
-    <div id="jsonViewer" class="json-box" style="display:none"></div>
-  {% else %}
-    <div class="empty">No files in <strong>{{ selected }}</strong> yet.</div>
-  {% endif %}
-</main>
+        {% endfor %}
+      </div>
 
-<div id="imgModal" class="modal" onclick="this.classList.remove('open')">
+      <div class="table-wrap" id="fileTable" style="display:none">
+        <table>
+          <thead><tr><th>Filename</th><th>Type</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
+          <tbody>
+            {% for item in items %}
+            <tr class="file-row" data-name="{{ item.name|lower }}">
+              <td class="mono" title="{{ item.name }}">{{ item.name }}</td>
+              <td class="mono">{{ item.ext or 'file' }}</td>
+              <td class="mono tabular">{{ item.size_kb }} KB</td>
+              <td class="mono tabular">{{ item.mtime }}</td>
+              <td>
+                {% if item.ext == 'json' %}
+                <button type="button" class="f-act" style="margin-right:10px" onclick="loadJson('{{ selected }}/{{ item.name }}')">Inspect</button>
+                {% endif %}
+                <a class="f-act" href="/download/{{ selected }}/{{ item.name }}" download>Download</a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <div id="jsonViewer" class="json-panel" style="display:none"></div>
+    {% else %}
+      <div class="empty">
+        <svg class="icon" style="width:28px;height:28px;margin-bottom:10px;color:var(--text-muted)" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        <p style="font-weight:500;color:var(--text)">No artifacts in {{ selected }}</p>
+        <p style="font-size:.82rem;margin-top:4px">This category will populate automatically once uploaded from your endpoint.</p>
+      </div>
+    {% endif %}
+  </main>
+</div>
+  </div>
+</div>
+
+<div id="imgModal" class="modal lightbox" onclick="this.classList.remove('open')">
   <img id="modalImg" src="" alt="">
 </div>
 
 <script>
-function openModal(src) {
+""" + _UI_SCRIPT + """
+function toggleSidebar(){
+  document.getElementById('vSidebar').classList.toggle('open');
+  document.getElementById('sideBackdrop').classList.toggle('open');
+}
+function setView(mode){
+  var g = document.getElementById('fileGrid');
+  var t = document.getElementById('fileTable');
+  if(!g || !t) return;
+  g.style.display = mode === 'grid' ? 'grid' : 'none';
+  t.style.display = mode === 'list' ? 'block' : 'none';
+  document.getElementById('vGridBtn').classList.toggle('active', mode === 'grid');
+  document.getElementById('vListBtn').classList.toggle('active', mode === 'list');
+}
+function openModal(src){
   document.getElementById('modalImg').src = src;
   document.getElementById('imgModal').classList.add('open');
 }
-
-function filterItems() {
-  const q = document.getElementById('filter').value.toLowerCase();
-  document.querySelectorAll('.file-item').forEach(el => {
+function filterItems(){
+  var q = document.getElementById('filter').value.toLowerCase();
+  document.querySelectorAll('.file-item,.file-row').forEach(function(el){
     el.style.display = el.dataset.name.includes(q) ? '' : 'none';
   });
-  document.querySelectorAll('#jsonViewer tbody tr').forEach(tr => {
+  document.querySelectorAll('#jsonViewer tbody tr').forEach(function(tr){
     tr.style.display = tr.innerText.toLowerCase().includes(q) ? '' : 'none';
   });
 }
-
-async function loadJson(path) {
-  const box = document.getElementById('jsonViewer');
+async function loadJson(path){
+  var box = document.getElementById('jsonViewer');
   box.style.display = 'block';
-  box.innerHTML = '<p style="color:#57606a">Loading ' + path + '…</p>';
-  const res = await fetch('/api/preview/' + encodeURI(path));
-  const payload = await res.json();
-  const rows = Array.isArray(payload.data) ? payload.data : [payload];
-  if (!rows.length || typeof rows[0] !== 'object') {
-    box.innerHTML = '<pre style="font-size:.78rem">' + JSON.stringify(payload, null, 2) + '</pre>';
+  box.innerHTML = '<p style="font-size:.82rem;color:var(--text-secondary)">Loading ' + path + '…</p>';
+  var res = await fetch('/api/preview/' + encodeURI(path));
+  var payload = await res.json();
+  var rows = Array.isArray(payload.data) ? payload.data : [payload];
+  if(!rows.length || typeof rows[0] !== 'object'){
+    box.innerHTML = '<pre class="mono" style="font-size:.77rem;overflow:auto">' + JSON.stringify(payload, null, 2) + '</pre>';
     return;
   }
-  const cols = [...new Set(rows.slice(0, 50).flatMap(r => Object.keys(r || {})))].slice(0, 8);
-  let html = '<div style="display:flex;justify-content:space-between;align-items:center"><strong>' + path + ' (' + rows.length + ' records)</strong><button class="btn" style="padding:4px 10px;font-size:.75rem" onclick="document.getElementById(\\'jsonViewer\\').style.display=\\'none\\'">Close</button></div>';
-  html += '<table><thead><tr>' + cols.map(c => '<th>' + c + '</th>').join('') + '</tr></thead><tbody>';
-  for (const r of rows.slice(0, 500)) {
-    html += '<tr>' + cols.map(c => {
-      const v = r && r[c] !== undefined ? (typeof r[c] === 'object' ? JSON.stringify(r[c]) : String(r[c])) : '';
+  var cols = [...new Set(rows.slice(0, 50).flatMap(function(r){ return Object.keys(r || {}); }))].slice(0, 8);
+  var html = '<div class="json-head"><strong>' + path + ' · ' + rows.length + ' records</strong><button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById(\\'jsonViewer\\').style.display=\\'none\\'">Close</button></div>';
+  html += '<div class="table-wrap"><table><thead><tr>' + cols.map(function(c){ return '<th>' + c + '</th>'; }).join('') + '</tr></thead><tbody>';
+  for(var i = 0; i < Math.min(rows.length, 500); i++){
+    var r = rows[i];
+    html += '<tr>' + cols.map(function(c){
+      var v = r && r[c] !== undefined ? (typeof r[c] === 'object' ? JSON.stringify(r[c]) : String(r[c])) : '';
       return '<td title="' + v.replace(/"/g, '&quot;') + '">' + v.replace(/</g, '&lt;') + '</td>';
     }).join('') + '</tr>';
   }
-  html += '</tbody></table>';
-  if (rows.length > 500) html += '<p style="font-size:.76rem;color:#57606a;margin-top:8px">Showing first 500 of ' + rows.length + ' records. Download the JSON file for the full dataset.</p>';
+  html += '</tbody></table></div>';
+  if(rows.length > 500) html += '<p style="font-size:.76rem;color:var(--text-muted);margin-top:10px">Showing first 500 of ' + rows.length + ' records. Download the JSON file for the full dataset.</p>';
   box.innerHTML = html;
   box.scrollIntoView({behavior: 'smooth'});
 }
 </script>
+</body>
+</html>"""
+
+REPORT_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>Audit Report · PixelVault</title>
+<style>
+""" + _UI_CSS + """
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px}
+.page-head h1{font-size:1.45rem;font-weight:600;letter-spacing:-0.025em}
+.page-head p{font-size:.84rem;color:var(--text-secondary);margin-top:3px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:18px}
+.stat{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);padding:16px 18px;box-shadow:var(--shadow-sm)}
+.stat-lbl{font-size:.72rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted)}
+.stat-val{font-size:1.45rem;font-weight:600;letter-spacing:-0.02em;margin-top:6px}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);box-shadow:var(--shadow-sm);overflow:auto}
+.panel + .panel{margin-top:16px}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 16px 0}
+.panel-title{font-size:.9rem;font-weight:600}
+.zero{color:var(--text-muted)}
+@media(max-width:900px){.stats{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Audit Report</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/report?format=json">JSON</a>
+        <a class="btn btn-primary" href="/download/zip">Export ZIP</a>
+      </div>
+    </header>
+    <main class="app-content">
+      <div class="page-head">
+        <div>
+          <h1>Acquisition audit</h1>
+          <p>Integrity summary for {{ report.user }} · generated {{ report.generated }}</p>
+        </div>
+      </div>
+      <section class="stats">
+        <div class="stat"><div class="stat-lbl">Artifacts</div><div class="stat-val tabular">{{ report.totals.files }}</div></div>
+        <div class="stat"><div class="stat-lbl">Storage</div><div class="stat-val tabular">{{ report.totals.size_mb }} MB</div></div>
+        <div class="stat"><div class="stat-lbl">SHA-256 hashes</div><div class="stat-val tabular">{{ report.totals.known_hashes }}</div></div>
+        <div class="stat"><div class="stat-lbl">Active categories</div><div class="stat-val tabular">{{ report.totals.active_categories }}<span style="font-size:.9rem;color:var(--text-muted);font-weight:500"> / {{ report.totals.categories }}</span></div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><div class="panel-title">Categories</div></div>
+        <table class="data-table" style="margin-top:12px">
+          <thead><tr><th>Category</th><th>Files</th><th>Size</th><th>Last upload</th><th></th></tr></thead>
+          <tbody>
+          {% for subdir, info in report.categories.items() %}
+            <tr class="{{ 'zero' if info.count == 0 else '' }}">
+              <td style="text-transform:capitalize">{{ subdir.replace('_', ' ') }}</td>
+              <td class="tabular">{{ info.count }}</td>
+              <td class="tabular">{{ info.size_mb }} MB</td>
+              <td class="mono">{{ info.last_upload or '—' }}</td>
+              <td>{% if info.count %}<a href="/viewer?category={{ subdir }}">Open</a>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </section>
+      {% if activity %}
+      <section class="panel">
+        <div class="panel-head"><div class="panel-title">Recent activity</div></div>
+        <table class="data-table" style="margin-top:12px">
+          <thead><tr><th>Time</th><th>Event</th><th>Detail</th></tr></thead>
+          <tbody>
+          {% for ev in activity %}
+            <tr>
+              <td class="mono">{{ ev.timestamp[:19].replace('T', ' ') }}</td>
+              <td class="mono">{{ ev.action }}</td>
+              <td class="wrap">{{ ev.detail }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </section>
+      {% endif %}
+    </main>
+  </div>
+</div>
+<script>""" + _UI_SCRIPT + """</script>
 </body>
 </html>"""
 

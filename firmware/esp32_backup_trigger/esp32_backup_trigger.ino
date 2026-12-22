@@ -20,7 +20,7 @@
 //   GPIO 18 → COMMS DATA        (Contacts, SMS, Call Logs)
 //   GPIO  4 → DEVICE & ALARMS   (Device Info, Alarms)
 //   GPIO 33 → APPS & APKS       (Apps, APKs)
-//   GPIO  5 → STORAGE & MAPS    (SD Card, Offline Maps)
+//   GPIO 13 → MEDIA RECOVERY    (Photo & Video Recovery)
 //
 // Wiring:
 //   Button between GPIO pin and GND.  Built-in INPUT_PULLUP, no resistor needed.
@@ -45,14 +45,14 @@
 
 // ── Server URL — update after every ngrok restart ────────────────────────────
 #define WAN_SERVER_URL \
-  "https://7a97-2409-40c1-e-ecd1-34ca-54e8-c66c-e795.ngrok-free.app"
+  "https://7922-2401-4900-ab39-ebe7-3541-88d5-1af-e6dc.ngrok-free.app"
 
 // Personal backup token from your account dashboard (required for multi-user auth).
 #define BACKUP_TOKEN "dj2mUkWjHtX_vndzGHoTVUcHvx6LW9VP"
 
-// ── Grouped Button Pins (1 Universal + 9 Data-Type Groups, all INPUT_PULLUP) ─
+// ── Grouped Button Pins (1 Universal + 8 Data-Type Groups, all INPUT_PULLUP) ─
 // Wire each button between its GPIO pin and GND (no external resistors needed).
-// Safe spare INPUT_PULLUP GPIOs left free: 14, 21, 22, 25, 27, 32
+// Safe spare INPUT_PULLUP GPIOs left free: 5, 14, 21, 22, 25, 27, 32
 struct BackupButton {
   uint8_t     pin;
   const char *label;
@@ -69,7 +69,6 @@ BackupButton BUTTONS[] = {
   { 18, "COMMS DATA",       "CONTACTS,SMS,CALL_LOGS",                   HIGH },
   {  4, "DEVICE & ALARMS",  "DEVICE_INFO,ALARMS_CLOCK",                 HIGH },
   { 33, "APPS & APKS",      "APPS,APKS",                                HIGH },
-  {  5, "STORAGE & MAPS",   "SD_CARD,OFFLINE_MAPS",                     HIGH },
   { 13, "MEDIA RECOVERY",   "RECOVERY",                                 HIGH },
 };
 const size_t NUM_BUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
