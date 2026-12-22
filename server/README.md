@@ -1,261 +1,285 @@
-# Android Media Backup — Complete Setup Guide
+# Android Full Backup — ESP32 + Termux + ngrok
 
-## Project Overview
+**No ADB required.** Press a button on the ESP32 → Termux backs up everything → files land on your Mac → download via browser.
 
-Physical button on ESP32 GPIO 19 → BLE HID types into Termux on Android →  
-Python backup client discovers media → user approves → files transfer via  
-ngrok HTTPS tunnel → macOS server validates + stores with SHA-256 verification.
+---
+
+## What gets backed up
+
+| Group (ESP32 GPIO) | Categories | Source / Method | Format |
+|---|---|---|---|
+| **Universal (GPIO 19)** | Full Backup | All categories below | JSON + files |
+| **Photos & Images (GPIO 16)** | `DCIM`, `PICTURES`, `SCREENSHOTS`, `WALLPAPERS` | `/sdcard/DCIM`, `Pictures`, `Screenshots`, `Wallpapers` | original files |
+| **Video & Audio (GPIO 17)** | `VIDEOS`, `AUDIO`, `RINGTONES` | `/sdcard/Movies`, `DCIM`, `Music`, `Recordings`, `Audiobooks`, `Ringtones`, `Notifications` | original files |
+| **Messaging Media (GPIO 23)** | `WHATSAPP`, `TELEGRAM` | `/sdcard/WhatsApp/Media`, `/sdcard/Telegram` | original files |
+| **Files & E-Books (GPIO 26)** | `DOWNLOADS`, `DOCUMENTS`, `ARCHIVES`, `EBOOKS` | `/sdcard/Download`, `Documents`, `Books` | original files |
+| **Comms Data (GPIO 18)** | `CONTACTS`, `SMS`, `CALL_LOGS` | `termux-contact-list`, `termux-sms-list`, `termux-call-log` | JSON + VCF |
+| **Device & Alarms (GPIO 4)** | `DEVICE_INFO`, `ALARMS_CLOCK` | `getprop`, `df`, `termux-battery-status`, `settings list` | JSON |
+| **Apps & APKs (GPIO 33)** | `APPS`, `APKS` | `pm list packages -3`, `pm path` | JSON + `.apk` |
+| **Storage & Maps (GPIO 5)** | `SD_CARD`, `OFFLINE_MAPS` | `/storage/*-*`, `/sdcard/Maps`, `/sdcard/osmand` | original files |
+| **Media Recovery (GPIO 13)** | `RECOVERY` | `.trashed-*`, `.Trash*`, `.thumbnails`, `.Statuses` | original files |
+
+**Files SHA-256 verified** at upload — server rejects any corrupted transfer.  
+**Duplicates skipped** — running backup again only transfers new files.
+
+---
+
+## Project structure
 
 ```
-esp32-android-media-backup/
-├── media_backup.ino                        ← Flash to ESP32
-└── server/
-    ├── server.py                           ← Run on macOS  (port 8019)
-    ├── requirements.txt
-    ├── .env                                ← Create this (auth token)
-    ├── payloads/
-    │   ├── media_backup.py                 ← Copy to ~/media_backup.py on Android
-    │   └── fetch_photos.py                 ← Legacy (kept for reference)
-    └── Android_Media_Backup/               ← All received files land here
-        ├── DCIM/
-        ├── Pictures/
-        ├── Screenshots/
-        ├── Movies/
-        ├── Downloads/
-        ├── Other/
-        └── Reports/
-            ├── acquisition_report.csv
-            ├── acquisition_report.json
-            ├── sha256_manifest.txt
-            └── transfer.log
+Android/
+├── README.md
+├── LICENSE
+├── .gitignore
+├── firmware/
+│   └── esp32_backup_trigger/
+│       └── esp32_backup_trigger.ino  ← Flash to ESP32 (BLE HID trigger)
+├── client/
+│   ├── backup.sh                     ← Runs in Termux (--menu, --only, or individual flags)
+│   └── apk/                          ← Termux APK/XAPK installers
+├── server/
+│   ├── server.py                     ← Run on Mac (port 8019)
+│   ├── requirements.txt              ← flask
+│   ├── start.sh                      ← One-command launcher
+│   └── .env                          ← Optional (UPLOAD_TOKEN)
+└── backups/                          ← All received backups (one folder per type)
+    ├── alarms_clock/
+    ├── apks/
+    ├── apps/
+    ├── archives/
+    ├── audio/
+    ├── call_logs/
+    ├── camera_dcim/
+    ├── contacts/
+    ├── device_info/
+    ├── documents/
+    ├── downloads/
+    ├── ebooks/
+    ├── offline_maps/
+    ├── other/
+    ├── pictures/
+    ├── recovery/
+    │   ├── photos/
+    │   └── videos/
+    ├── reports/                      ← sha256_manifest.txt, acquisition_report.csv, transfer.log
+    ├── ringtones/
+    ├── screenshots/
+    ├── sd_card/
+    ├── sms/
+    ├── telegram/
+    ├── videos/
+    ├── wallpapers/
+    └── whatsapp/
 ```
 
 ---
 
-## Step 1 — macOS: Install dependencies
+## Quick start
+
+### Step 1 — Mac: Install ngrok
 
 ```bash
-cd /path/to/esp32-android-media-backup/server
-pip3 install flask
+brew install ngrok/ngrok/ngrok
+# or download from https://ngrok.com/download
 ```
 
----
-
-## Step 2 — macOS: Set auth token
+### Step 2 — Mac: Create auth token (optional but recommended)
 
 ```bash
-# Generate a strong token
 python3 -c "import secrets; print(secrets.token_hex(32))"
-
-# Save it (never commit this file to git)
-echo 'UPLOAD_TOKEN=paste_your_token_here' > .env
+# copy the output, then:
+echo 'UPLOAD_TOKEN=paste_token_here' > server/.env
 ```
 
-The same token must be set on the Android device:
+### Step 3 — Mac: Start the server
 
 ```bash
-# In Termux on Android:
-echo "paste_your_token_here" > ~/.backup_token
-chmod 600 ~/.backup_token
+cd server
+./start.sh
+# Opens venv, installs flask, starts server on port 8019
 ```
 
----
-
-## Step 3 — macOS: Start ngrok tunnel
+### Step 4 — Mac: Start ngrok tunnel (new terminal tab)
 
 ```bash
-# Tab 1
 ngrok http 8019
 ```
 
-Copy the `https://xxxx.ngrok-free.app` URL printed by ngrok.
+Copy the `https://xxxx.ngrok-free.app` URL.
 
----
+### Step 5 — ESP32: Update the URL and flash
 
-## Step 4 — macOS: Start server
+Open `firmware/esp32_backup_trigger/esp32_backup_trigger.ino` in Arduino IDE.  
+Change this line:
+
+```cpp
+#define WAN_SERVER_URL "https://xxxx.ngrok-free.app"
+```
+
+If you set an auth token:
+
+```cpp
+#define BACKUP_TOKEN "paste_token_here"
+```
+
+Flash to ESP32 (Board: ESP32 Dev Module, 115200 baud).  
+Library needed: **ESP32 BLE Keyboard** by T-vK (search in Library Manager).
+
+### Step 6 — Phone: One-time Termux setup
+
+Install Termux from [F-Droid](https://f-droid.org/packages/com.termux/) (not Play Store).
 
 ```bash
-# Tab 2
-cd esp32-android-media-backup/server
-python3 server.py
+# In Termux:
+pkg update -y
+pkg install termux-api curl coreutils tar python -y
+termux-setup-storage    # tap "Allow" when prompted
 ```
 
-The server prints the detected ngrok URL. Confirm it matches Tab 1.
+Grant permissions (Android Settings → Apps → Termux → Permissions):
+- ✅ Contacts
+- ✅ Phone (for call logs)
+- ✅ SMS
+- ✅ Files and media / Storage
 
 ---
 
-## Step 5 — ESP32: Flash firmware
+## Using the ESP32 buttons
 
-1. Open `media_backup.ino` in Arduino IDE.
-2. Replace `WAN_SERVER_URL`:
-   ```cpp
-   #define WAN_SERVER_URL "https://xxxx.ngrok-free.app"
-   ```
-3. Flash to ESP32.
+| GPIO | Press | What runs |
+|---|---|---|
+| **19** | Short | **Full backup** — all 14 categories |
+| **18** | Short | **Media only** — photos, videos, WhatsApp, Downloads |
+| **5** | Short | **Data only** — contacts, SMS, call logs |
+| **19** | Long ≥2s | Opens the **dashboard** in Chrome |
+
+Wiring: button between GPIO pin and GND. No resistor needed (INPUT_PULLUP).
 
 ---
 
-## Step 6 — Android: One-time Termux setup
+## How the backup flow works
 
-Install Termux from **F-Droid** (not Play Store — the Play Store build lacks permissions).
+```
+Press ESP32 button
+  ↓
+ESP32 (BLE keyboard) types 6 lines into Termux:
+  bash << 'BKEOF'
+  export SERVER_URL="https://xxxx.ngrok-free.app"
+  export BACKUP_TOKEN="..."
+  export BACKUP_CATEGORY=""
+  curl -fsSL ... /payloads/backup.sh | bash
+  BKEOF
+  ↓
+Termux downloads backup.sh from the Mac server
+  ↓
+backup.sh runs on the phone:
+  Phase 1  → getprop + pm list    → POST /upload/json  → device_info/
+  Phase 2  → termux-contact-list  → POST /upload/json  → contacts/
+                                   POST /upload        → contacts/ (VCF file)
+  Phase 3-11 → find + curl        → POST /upload       → media/ files/
+  Phase 12 → pm path + cp APK    → POST /upload        → apps/apks/
+  Phase 13 → termux-sms-list     → POST /upload/json  → sms/
+  Phase 14 → termux-call-log     → POST /upload/json  → call_logs/
+  ↓
+Mac server verifies SHA-256, deduplicates, saves files
+```
+
+---
+
+## Dashboard & Downloads
+
+After backup, open your browser:
+
+| URL | What you see |
+|---|---|
+| `http://localhost:8019/` | Dashboard — all categories with file counts and sizes |
+| `http://localhost:8019/files` | Photo/video gallery with thumbnails |
+| `http://localhost:8019/report` | JSON report — counts, sizes, timestamps |
+| `http://localhost:8019/download/zip` | **Download everything as one ZIP** |
+| `http://localhost:8019/download/zip?category=contacts` | Download just contacts |
+| `http://localhost:8019/download/zip?category=media/DCIM` | Download just camera photos |
+| `http://localhost:8019/download/<subdir>/<filename>` | Download a specific file |
+
+The dashboard also has a **⬇ Download ALL (ZIP)** button and per-category ZIP links.
+
+---
+
+## Running manually without ESP32
+
+You can also trigger the backup manually from Termux at any time:
 
 ```bash
-# In Termux
-pkg update && pkg upgrade -y
-pkg install python
-termux-setup-storage    # tap "Allow" in the system dialog
+# In Termux on Android:
+export SERVER_URL="https://xxxx.ngrok-free.app"
+export BACKUP_TOKEN="your_token_here"   # optional
+curl -fsSL -H "ngrok-skip-browser-warning: true" \
+  "${SERVER_URL}/payloads/backup.sh" | bash
 ```
 
-Copy the backup client to the home directory:
+Or for specific categories:
 
 ```bash
-# Option A — copy from server via curl (run once after server is started)
-curl -s -L -H "ngrok-skip-browser-warning: true" \
-     -o ~/media_backup.py \
-     https://xxxx.ngrok-free.app/payloads/media_backup.py
-
-# Option B — copy manually via USB / Bluetooth file transfer
-cp /sdcard/Download/media_backup.py ~/media_backup.py
-```
-
-Set the auth token:
-
-```bash
-echo "paste_your_token_here" > ~/.backup_token
-chmod 600 ~/.backup_token
-```
-
-Verify it works:
-
-```bash
-python3 ~/media_backup.py https://xxxx.ngrok-free.app
+export BACKUP_CATEGORY="MEDIA"   # media only
+export BACKUP_CATEGORY="DATA"    # contacts + SMS + calls only
+export BACKUP_CATEGORY=""        # full backup
 ```
 
 ---
 
-## Step 7 — Run a backup (button trigger)
-
-1. Android must be paired to ESP32 via Bluetooth.
-2. Press the button on **GPIO 19**.
-3. ESP32 types into Termux — Termux opens and `media_backup.py` launches.
-4. The script shows discovered media by category and asks for confirmation.
-5. Type `all` or a category name (e.g. `DCIM`, `Screenshots`) and press Enter.
-6. Type `y` to confirm.
-7. Files upload with live progress output in Termux.
-
----
-
-## Viewing results on macOS
-
-| URL | Description |
-|-----|-------------|
-| `http://localhost:8019/health` | Server status |
-| `http://localhost:8019/files` | Photo/video gallery (grouped by category) |
-| `http://localhost:8019/report` | JSON acquisition report |
-| `http://localhost:8019/download/DCIM/<filename>` | Download individual file |
-
-All files are saved to:
-```
-esp32-android-media-backup/server/Android_Media_Backup/
-```
-
----
-
-## SHA-256 Verification
-
-The manifest file at `Android_Media_Backup/Reports/sha256_manifest.txt`  
-contains one line per file: `<sha256>  <stored_filename>`
-
-Verify all received files from macOS Terminal:
+## SHA-256 verification (on Mac)
 
 ```bash
-cd esp32-android-media-backup/server/Android_Media_Backup
-
-# Verify every file against the manifest
-while IFS='  ' read -r hash fname; do
-  # find the file in any subdirectory
-  path=$(find . -name "$fname" 2>/dev/null | head -1)
-  if [ -z "$path" ]; then
-    echo "MISSING: $fname"
-  else
-    actual=$(shasum -a 256 "$path" | awk '{print $1}')
-    if [ "$actual" = "$hash" ]; then
-      echo "OK      $fname"
-    else
-      echo "CORRUPT $fname  (expected $hash  got $actual)"
-    fi
-  fi
-done < Reports/sha256_manifest.txt
+cd server/Android_Full_Backup
+while IFS='  ' read -r hash relpath; do
+  actual=$(shasum -a 256 "$relpath" 2>/dev/null | awk '{print $1}')
+  [ "$actual" = "$hash" ] && echo "OK  $relpath" || echo "FAIL $relpath"
+done < reports/sha256_manifest.txt
 ```
 
 ---
 
-## API Reference
+## API reference
 
-### GET /health
-No authentication required.
-```json
-{"status": "ok", "files": 42, "max_file_mb": 500}
-```
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `GET` | `/health` | No | Server liveness probe |
+| `GET` | `/` | No | Full dashboard |
+| `GET` | `/files` | No | Media gallery |
+| `GET` | `/report` | No | JSON acquisition report |
+| `GET` | `/download/zip` | No | Download all as ZIP |
+| `GET` | `/download/zip?category=X` | No | Download category as ZIP |
+| `GET` | `/download/<path>` | No | Download a single file |
+| `POST` | `/upload` | Token | Upload a file (multipart) |
+| `POST` | `/upload/json` | Token | Upload JSON data (contacts/SMS/etc) |
+| `GET` | `/payloads/<file>` | No | Serve scripts to Termux |
 
-### POST /upload
-Requires `X-Backup-Token` header.  
-Multipart/form-data fields: `file`, `sha256`, `category`, `mtime`.
-```json
-{"ok": true, "saved": "20261113_120000_abc12345_IMG_1234.jpg",
- "category": "DCIM", "size_kb": 3421, "sha256": "...", "file_id": "..."}
-```
-Returns `409` if SHA-256 already in manifest (duplicate).  
-Returns `422` if server-computed SHA-256 does not match client-sent value (corruption).  
-Returns `401` if token is wrong.  
-Returns `415` if file extension is unsupported.
-
-### GET /files
-HTML gallery — no authentication required.  
-Groups files by category. Auto-refreshes every 15 s.
-
-### GET /download/\<category\>/\<filename\>
-Download a file. No path traversal allowed (`..` rejected).
-
-### GET /report
-JSON acquisition report with per-category counts, sizes, and last upload time.
-
-### GET /payloads/\<filename\>
-Serves `media_backup.py` and other scripts to Termux. No authentication required.
+**POST `/upload` fields:** `file`, `sha256`, `category`, `mtime`  
+**POST `/upload/json` body:** `{"category": "...", "data": [...]}`
 
 ---
 
 ## Troubleshooting
 
-| Symptom | Fix |
-|---------|-----|
-| ESP32 opens wrong app | Check launcher: Pixel needs WIN alone (not WIN+S). Increase `openSearch` delay to 1800. |
-| Termux types in wrong app | Increase `openApp("Termux", 4000)` wait time. |
-| `No media found` | Run `termux-setup-storage` and tap Allow. |
-| `Auth error` | Check `~/.backup_token` on Android matches `.env` on macOS. |
-| `SHA-256 mismatch` | Network corruption — script retries automatically up to 3 times. |
-| Server not reachable | Check ngrok is running (`Tab 1`), server is running (`Tab 2`), URL in `.ino` matches. |
-| Large files fail | ngrok free tier has a 1 GB/month limit. For large libraries use LAN mode (skip ngrok, use `http://MAC_IP:8019`). |
-| Duplicate uploads | Incremental state in `~/.media_backup_state.json` tracks uploaded SHAs. Delete to reset. |
+| Problem | Fix |
+|---|---|
+| ESP32 opens wrong app | Increase `APP_OPEN_MS` in `.ino` from 3000 to 4500 |
+| Termux doesn't respond | Termux must be in foreground when pairing BLE |
+| `Server not reachable` | Make sure `ngrok http 8019` is running AND `server.py` is running |
+| URL changed | Re-flash ESP32 with new `WAN_SERVER_URL` after each ngrok restart |
+| `termux-contact-list` returns empty | Grant Contacts permission in Android Settings → Apps → Termux |
+| SMS/call log empty | Grant Phone + SMS permissions in Android Settings → Apps → Termux |
+| Photos not found | Run `termux-setup-storage` and tap Allow, then reopen Termux |
+| Large files fail | 500 MB per file limit. For videos: edit `MAX_FILE_MB = 500` in `server.py` |
+| BLE not connecting | Unpair ESP32 from phone, restart ESP32, pair again |
+| `pkg install` fails | Run `pkg update -y` first |
 
 ---
 
-## Security Notes
+## Security notes
 
-- Auth token is never printed to the terminal log by the server.
-- Token comparison uses `hmac.compare_digest` to prevent timing attacks.
-- Filenames are sanitised with a strict allowlist regex before saving.
-- All download paths are verified to be inside `BACKUP_DIR` using `Path.resolve()`.
-- `termux-setup-storage` grants access only to Android shared storage (`/sdcard`).
-  Application-private data (`/data/data/...`) is never accessible from Termux.
-- The script explicitly asks for user confirmation before transferring any file.
-- No files are transferred without explicit `y` confirmation.
-
----
-
-## Incremental Backup
-
-The client stores a SHA-256 state file at `~/.media_backup_state.json` on Android.  
-Files already uploaded are detected by hash before uploading and skipped.  
-The server also performs a fast-path duplicate check against the manifest.  
-Running the backup again only transfers new or changed files.
+- Auth token uses `hmac.compare_digest` — immune to timing attacks.
+- Filenames sanitised before saving — no path traversal possible.
+- Downloads verified with `Path.resolve().relative_to(BACKUP_DIR)`.
+- Server only accepts files with whitelisted extensions.
+- `termux-setup-storage` only grants access to `/sdcard` — not app private storage.
+- Private app data (`/data/data/`) is **never accessible** without root and is not attempted.

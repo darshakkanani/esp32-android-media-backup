@@ -1,0 +1,114 @@
+{
+  "generated": "2026-12-20T17:28:24.884621",
+  "categories": {
+    "01_photos_images/dcim": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "01_photos_images/pictures": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "01_photos_images/screenshots": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "01_photos_images/wallpapers": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "02_video_audio/videos": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "02_video_audio/audio": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "02_video_audio/ringtones": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "03_messaging_media/whatsapp": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "03_messaging_media/telegram": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "04_files_ebooks/downloads": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "04_files_ebooks/documents": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "04_files_ebooks/archives": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "04_files_ebooks/ebooks": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "04_files_ebooks/other": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "05_comms_data/contacts": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "07_apps_apks/apks": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "09_storage_maps/sd_card": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "09_storage_maps/offline_maps": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "05_comms_data/sms": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "05_comms_data/call_logs": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "06_device_alarms/device_info": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "06_device_alarms/alarms_clock": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "06_device_alarms/device_settings": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "07_apps_apks/apps_list": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "08_network/wifi_info": {
+      "count": 0,
+      "size_mb": 0
+    },
+    "08_network/bluetooth_info": {
+      "count": 0,
+      "size_mb": 0
+    }
+  },
+  "totals": {
+    "files": 0,
+    "size_mb": 0.0,
+    "known_hashes": 32
+  }
+}
