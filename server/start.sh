@@ -48,18 +48,25 @@ if [ -z "${UPLOAD_TOKEN:-}" ]; then
     echo ""
 fi
 
-# ── ngrok check ───────────────────────────────────────────────────────────────
-if ! curl -s http://127.0.0.1:4040/api/tunnels &>/dev/null; then
+# ── Public URL / Tunnel check ─────────────────────────────────────────────────
+if [ -n "${PUBLIC_URL:-${CLOUDFLARE_TUNNEL_URL:-}}" ]; then
+    echo "[start.sh] Permanent public URL configured: ${PUBLIC_URL:-$CLOUDFLARE_TUNNEL_URL}"
+elif ! curl -s http://127.0.0.1:4040/api/tunnels &>/dev/null; then
     echo ""
-    echo "[WARNING] ngrok not detected on port 4040."
-    echo "  Run in another terminal:  ngrok http 8019"
-    echo "  Then restart this server."
+    echo "[INFO] No ngrok detected on port 4040 and no PUBLIC_URL set."
+    echo "  Cloudflare (recommended):  ./start_cloudflare.sh"
+    echo "  ngrok:                     ngrok http 8019"
     echo ""
 fi
 
 echo "[start.sh] Starting server on port 8019..."
-echo "  Dashboard : http://localhost:8019/"
-echo "  Gallery   : http://localhost:8019/files"
+echo "  Dashboard   : http://localhost:8019/"
+echo "  Explorer    : http://localhost:8019/viewer"
+echo "  EXIF Map    : http://localhost:8019/map"
+echo "  Analytics   : http://localhost:8019/analytics"
+echo "  Carver      : http://localhost:8019/carve"
+echo "  Restore     : http://localhost:8019/restore"
+echo "  PDF Report  : http://localhost:8019/report/pdf"
 echo ""
 
 exec python3 server.py

@@ -1,7 +1,7 @@
 {
   "user": "darshakkanani",
   "user_id": "u_1183a6205573",
-  "generated": "2026-12-22T21:28:06",
+  "generated": "2026-12-23T11:09:10",
   "categories": {
     "camera_dcim": {
       "count": 0,
@@ -83,16 +83,6 @@
       "size_mb": 0,
       "last_upload": null
     },
-    "sd_card": {
-      "count": 0,
-      "size_mb": 0,
-      "last_upload": null
-    },
-    "offline_maps": {
-      "count": 0,
-      "size_mb": 0,
-      "last_upload": null
-    },
     "recovery": {
       "count": 0,
       "size_mb": 0,
@@ -139,6 +129,6 @@
     "size_mb": 0.0,
     "known_hashes": 0,
     "active_categories": 0,
-    "categories": 26
+    "categories": 24
   }
 }

@@ -1,0 +1,30 @@
+{
+  "category": "alarms_clock",
+  "device": "unknown",
+  "received_at": "2026-12-23T09:10:13.536928Z",
+  "count": 1,
+  "data": [
+    {
+      "timezone": "Asia/Kolkata",
+      "local_time": "2026-12-23T14:40:13+05:30",
+      "system_settings": {},
+      "global_settings": {},
+      "dumpsys_summary": [],
+      "alarm_audio_files": [
+        "/sdcard/Notifications/Yahoo - Chime.mp3",
+        "/sdcard/Notifications/Yahoo - Classic.mp3",
+        "/sdcard/Notifications/Yahoo - Completion.m4a",
+        "/sdcard/Notifications/Yahoo - Easy.m4a",
+        "/sdcard/Notifications/Yahoo - Got Mail.mp3",
+        "/sdcard/Notifications/Yahoo - Mallet.m4a",
+        "/sdcard/Notifications/Yahoo - Melody.m4a",
+        "/sdcard/Notifications/Yahoo - Precision.m4a",
+        "/sdcard/Notifications/Yahoo - Reflective.m4a",
+        "/sdcard/Notifications/Yahoo - Sequence.m4a",
+        "/sdcard/Notifications/Yahoo - Skipping Rocks.m4a",
+        "/sdcard/Notifications/Yahoo - Snip Snap.m4a",
+        "/sdcard/Notifications/Yahoo - Soft Reminder.m4a"
+      ]
+    }
+  ]
+}

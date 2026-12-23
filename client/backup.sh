@@ -46,6 +46,7 @@ set -uo pipefail
 SERVER="${SERVER_URL:-__SERVER_URL__}"
 TOKEN="${BACKUP_TOKEN:-}"
 CATEGORY="${BACKUP_CATEGORY:-}"        # ""=full, or comma-separated categories
+PARALLEL="${PARALLEL_UPLOADS:-4}"      # concurrent file uploads (1-8)
 
 # ── Usage & interactive menu ──────────────────────────────────────────────────
 show_help() {
@@ -56,6 +57,7 @@ Options:
   --menu, -m         Interactive menu to pick data types to back up
   --list, -l         List all available backup categories
   --only <cats>      Comma-separated categories (e.g. --only sms,contacts)
+  --parallel <N>     Concurrent file uploads (default: 4)
   --help, -h         Show this help message
 
 Group shortcuts:
@@ -171,6 +173,9 @@ if [ $# -gt 0 ]; then
       --only)
         [ $# -lt 2 ] && { echo "--only requires a value" >&2; exit 1; }
         CLI_CATS+=("$2"); shift 2 ;;
+      --parallel)
+        [ $# -lt 2 ] && { echo "--parallel requires a number" >&2; exit 1; }
+        PARALLEL="$2"; shift 2 ;;
       --*)
         CLI_CATS+=("${1#--}"); shift ;;
       *)
@@ -193,14 +198,32 @@ log()   { echo -e "${CYAN}[$(date '+%H:%M:%S')]${NC} $*"; }
 ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 err()   { echo -e "${RED}[ERR]${NC} $*"; }
-title() { echo -e "\n${BOLD}${CYAN}══════ $* ══════${NC}"; }
 
 # ── Counters ──────────────────────────────────────────────────────────────────
 TOTAL_OK=0; TOTAL_FAIL=0; TOTAL_SKIP=0; TOTAL_RECORDS=0
 
+CURRENT_PHASE=""
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 UPLOAD_URL="${SERVER}/upload"
 JSON_URL="${SERVER}/upload/json"
+PROGRESS_URL="${SERVER}/api/progress"
+
+report_progress() {
+  local st="${1:-running}" cur="${2:-}"
+  [ -z "$TOKEN" ] && return 0
+  local esc_phase esc_file
+  esc_phase=$(printf '%s' "$CURRENT_PHASE" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  esc_file=$(printf '%s' "$cur" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  curl -s -L -X POST \
+    -H "Content-Type: application/json" \
+    -H "ngrok-skip-browser-warning: true" \
+    -H "X-Backup-Token: $TOKEN" \
+    -d "{\"status\":\"$st\",\"phase\":\"$esc_phase\",\"current_file\":\"$esc_file\",\"uploaded\":$TOTAL_OK,\"skipped\":$TOTAL_SKIP,\"failed\":$TOTAL_FAIL}" \
+    --connect-timeout 3 --max-time 4 \
+    "$PROGRESS_URL" >/dev/null 2>&1 || true
+}
+
+title() { CURRENT_PHASE="$*"; echo -e "\n${BOLD}${CYAN}══════ $* ══════${NC}"; report_progress "running" ""; }
 
 # ── Category gate: returns 0=run, 1=skip ─────────────────────────────────────
 # Usage:  should_run SMS DATA
@@ -221,38 +244,46 @@ should_run() {
   return 1
 }
 
-# ── Upload a single file (multipart + SHA-256) ────────────────────────────────
+# ── Upload a single file (multipart + SHA-256 + original metadata) ────────────
 upload_file() {
-  local f="$1" cat="$2"
+  local f="$1" cat="$2" stat_file="${3:-}"
   [ ! -f "$f" ] && return
-  local sha mtime resp
+  local sha mtime orig_size base resp
+  base=$(basename "$f")
   sha=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
-  [ -z "$sha" ] && { err "sha256sum failed: $f"; TOTAL_FAIL=$((TOTAL_FAIL+1)); return; }
+  [ -z "$sha" ] && {
+    err "sha256sum failed: $f"
+    if [ -n "$stat_file" ]; then echo "FAIL" >> "$stat_file"; else TOTAL_FAIL=$((TOTAL_FAIL+1)); fi
+    return
+  }
   mtime=$(stat -c '%Y' "$f" 2>/dev/null || echo "")
+  orig_size=$(stat -c '%s' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null | tr -d ' ' || echo "")
   resp=$(curl -s -L \
     -H "ngrok-skip-browser-warning: true" \
     ${TOKEN:+-H "X-Backup-Token: $TOKEN"} \
-    -F "file=@${f};filename=$(basename "$f")" \
+    -F "file=@${f};filename=${base}" \
     -F "sha256=$sha" \
     -F "category=$cat" \
     -F "mtime=$mtime" \
+    -F "orig_size=$orig_size" \
+    -F "orig_path=$f" \
     --connect-timeout 15 \
     --max-time 600 \
     "$UPLOAD_URL" 2>&1)
   if echo "$resp" | grep -q '"ok": *true'; then
     if echo "$resp" | grep -q '"duplicate": *true'; then
-      TOTAL_SKIP=$((TOTAL_SKIP+1))
+      if [ -n "$stat_file" ]; then echo "SKIP" >> "$stat_file"; else TOTAL_SKIP=$((TOTAL_SKIP+1)); fi
     else
-      TOTAL_OK=$((TOTAL_OK+1))
-      ok "$(basename "$f") [${cat}]"
+      if [ -n "$stat_file" ]; then echo "OK" >> "$stat_file"; else TOTAL_OK=$((TOTAL_OK+1)); fi
+      ok "${base} [${cat}]"
     fi
   else
-    TOTAL_FAIL=$((TOTAL_FAIL+1))
-    err "FAIL $(basename "$f"): $resp"
+    if [ -n "$stat_file" ]; then echo "FAIL" >> "$stat_file"; else TOTAL_FAIL=$((TOTAL_FAIL+1)); fi
+    err "FAIL ${base}: $resp"
   fi
 }
 
-# ── Upload all matching files in a directory recursively ──────────────────────
+# ── Upload all matching files in a directory recursively (parallel) ───────────
 # Args: <dir> <category> [ext1 ext2 ...]  (exts like "*.jpg")
 upload_dir() {
   local dir="$1" cat="$2"
@@ -270,12 +301,44 @@ upload_dir() {
     done
     find_args+=(")")
   fi
-  log "Scanning $dir → [$cat] …"
-  local n=0
-  while IFS= read -r -d '' f; do
-    upload_file "$f" "$cat"
-    n=$((n+1))
-  done < <(find "$dir" -maxdepth 20 -type f "${find_args[@]}" -print0 2>/dev/null)
+  log "Scanning $dir → [$cat] (parallel=${PARALLEL}) …"
+  local list_file stat_file n
+  list_file=$(mktemp) || return
+  stat_file=$(mktemp) || { rm -f "$list_file"; return; }
+  find "$dir" -maxdepth 20 -type f "${find_args[@]}" -print0 2>/dev/null > "$list_file"
+  n=$(tr -cd '\0' < "$list_file" | wc -c | tr -d ' ')
+  if [ "$n" -gt 0 ]; then
+    report_progress "running" "$dir ($n files)"
+    local workers="${PARALLEL:-4}"
+    case "$workers" in
+      ''|*[!0-9]*|0) workers=1 ;;
+    esac
+    if [ "$workers" -le 1 ]; then
+      while IFS= read -r -d '' f; do
+        upload_file "$f" "$cat" "$stat_file"
+      done < "$list_file"
+    else
+      local active=0
+      while IFS= read -r -d '' f; do
+        upload_file "$f" "$cat" "$stat_file" &
+        active=$((active+1))
+        if [ "$active" -ge "$workers" ]; then
+          wait -n 2>/dev/null || wait
+          active=$((active-1))
+        fi
+      done < "$list_file"
+      wait
+    fi
+    local ok_c skip_c fail_c
+    ok_c=$(grep -c '^OK$' "$stat_file" 2>/dev/null || true)
+    skip_c=$(grep -c '^SKIP$' "$stat_file" 2>/dev/null || true)
+    fail_c=$(grep -c '^FAIL$' "$stat_file" 2>/dev/null || true)
+    TOTAL_OK=$((TOTAL_OK + ${ok_c:-0}))
+    TOTAL_SKIP=$((TOTAL_SKIP + ${skip_c:-0}))
+    TOTAL_FAIL=$((TOTAL_FAIL + ${fail_c:-0}))
+    report_progress "running" "Done: $dir"
+  fi
+  rm -f "$list_file" "$stat_file"
   log "  → $n files found in $dir"
 }
 
@@ -884,6 +947,7 @@ fi
 # DONE
 # =============================================================================
 title "BACKUP COMPLETE"
+report_progress "done" "Completed"
 printf "${GREEN}  ✓ Uploaded : ${TOTAL_OK}${NC}"
 [ "$TOTAL_RECORDS" -gt 0 ] && printf "  (${TOTAL_RECORDS} records)"
 printf "\n"

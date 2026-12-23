@@ -51,6 +51,14 @@ A complete, **no-ADB** Android backup and media-recovery system. An **ESP32** ac
   - Inline image lightbox, HTML5 video & audio players, live filename/record search, and an interactive **JSON table viewer** for contacts, SMS, call logs, device info, alarms, and apps.
 - **Media Gallery (`/files`) & One-Click ZIP (`/download/zip`):** Download your entire vault or any individual category as a ZIP archive.
 - **One-Click Delete All Data:** Permanently wipe all backed-up files, recovered media, and reports for your account from the dashboard.
+- **Signed PDF Acquisition Report (`/report/pdf`):** Generates a printable forensic PDF summary with device info, operator account, total files, category breakdown, and SHA-256 chain-of-custody hashes.
+- **EXIF Metadata & GPS Map (`/map`):** Extracts camera model, timestamp, and GPS coordinates from backed-up/recovered photos and plots them on an interactive map.
+- **SMS & Call Log Analytics (`/analytics`):** Search and filter calls/SMS by number, direction, and duration, with top-contacted number shortcuts.
+- **Raw Image Carver (`/carve`) & Recovery Metadata:** Logs original file `mtime`, `orig_size`, and `orig_path`; supports uploading raw `.img`/`.dd`/`.raw` dumps to carve deleted JPEG & PNG files into `recovery/photos/`.
+- **Live Upload Progress (`/api/status`):** `backup.sh` streams active phase, current file, and Uploaded/Skipped/Failed counts directly to the dashboard.
+- **Parallel Uploads (`--parallel N`):** Uploads up to 4 files concurrently by default for faster media backups.
+- **Permanent Domain Support (Cloudflare Tunnel):** Use `server/start_cloudflare.sh` with a named tunnel and `PUBLIC_URL` in `server/.env` so your ESP32 URL never expires.
+- **AES-256 Encrypted ZIP & Restore Flow (`/restore`):** Password-protect exported ZIPs (`?password=...` or dashboard modal) and restore contacts (`.vcf`) or APKs with one-click downloads.
 - **SHA-256 Verification & Deduplication:** Every uploaded file is verified against its SHA-256 hash; already-backed-up files are automatically skipped.
 - **Photo & Video Recovery (`--recovery`):** Scans Android Scoped Storage trash (`.trashed-*`), `.Trash*`/`.Recycle` folders, `.thumbnails` caches, and WhatsApp `.Statuses`/`.Links`/`.Shared`, sorting recovered files into `recovery/photos/` and `recovery/videos/`.
 - **Smart Contact Cleanup & VCF Export:** Resolves phone-number-only display names, deduplicates entries, and saves both cleaned JSON and a ready-to-import `.vcf` file.
@@ -269,8 +277,14 @@ bash backup.sh --help
 | `/` | Login | Dashboard: stats, Termux command, category cards, token rotation, **Delete All Data** |
 | `/viewer` | Login | Unified **Backup & Recovery Explorer** (media, recovery, JSON tables, search) |
 | `/files` | Login | Visual Media & Recovery Gallery |
-| `/report` | Login | JSON acquisition report (`totals`, per-category counts & sizes) |
-| `/download/zip` | Login | Download all backups (or `?category=<subdir>`) as a ZIP |
+| `/report` | Login | JSON / HTML acquisition report (`totals`, per-category counts & sizes) |
+| `/report/pdf` | Login | Printable/signed PDF forensic summary with SHA-256 manifest |
+| `/map` | Login | Interactive EXIF metadata & GPS photo map |
+| `/analytics` | Login | SMS & Call Log analytics, search, and top-contacted numbers |
+| `/carve` | Login | Upload raw `.img`/`.dd`/`.raw` dumps to carve deleted JPEG/PNG photos |
+| `/restore` | Login | Guided restore for contacts (`.vcf`) and backed-up APKs |
+| `/api/status`, `/api/progress` | Login / Token | Live upload progress streaming to dashboard |
+| `/download/zip` | Login | Download all backups (optional `?category=<subdir>` and `?password=<pw>` for AES-256) |
 | `/account/rotate-token` | Login (`POST`) | Generate a new `X-Backup-Token` (invalidates the old one) |
 | `/account/delete-all` | Login (`POST`) | Permanently delete all backed-up data for the signed-in user |
 | `/upload`, `/upload/json` | `X-Backup-Token` | Multipart file upload (SHA-256 verified) & JSON payload upload |

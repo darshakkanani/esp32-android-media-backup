@@ -49,6 +49,26 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from functools import wraps
 
+try:
+    import pyzipper
+except ImportError:
+    pyzipper = None
+
+try:
+    from PIL import Image, ExifTags
+except ImportError:
+    Image = None
+    ExifTags = None
+
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet
+    HAS_REPORTLAB = True
+except ImportError:
+    HAS_REPORTLAB = False
+
 from flask import (
     Flask, request, jsonify, g, session,
     redirect, url_for,
@@ -277,7 +297,7 @@ def _append_manifest_for(root: Path, sha256: str, path: str) -> None:
         fh.write(f"{sha256}  {path}\n")
 
 _CSV_FIELDS = ["timestamp", "original_name", "saved_name",
-               "category", "size_bytes", "sha256", "client_mtime"]
+               "category", "size_bytes", "orig_size", "sha256", "client_mtime", "orig_path"]
 
 def _append_csv_for(root: Path, row: dict) -> None:
     csv_path = root / "reports" / "acquisition_report.csv"
@@ -421,8 +441,10 @@ def upload():
         "saved_name":    stored_name,
         "category":      subdir,
         "size_bytes":    size_bytes,
+        "orig_size":     request.form.get("orig_size", str(size_bytes)),
         "sha256":        server_sha,
         "client_mtime":  request.form.get("mtime", ""),
+        "orig_path":     request.form.get("orig_path", ""),
     })
     _append_activity_for(
         g.backup_root,
@@ -954,11 +976,445 @@ def serve_apk(filename):
     return send_from_directory(str(APK_DIR), filename, as_attachment=True)
 
 
+@app.route("/api/progress", methods=["POST"])
+@require_token
+def update_progress():
+    """Receive live backup progress updates from backup.sh."""
+    body = request.get_json(silent=True, force=True) or {}
+    status_path = g.backup_root / "reports" / "live_status.json"
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "status":       str(body.get("status", "running")),
+        "phase":        str(body.get("phase", "")),
+        "current_file": str(body.get("current_file", "")),
+        "uploaded":     int(body.get("uploaded", 0) or 0),
+        "skipped":      int(body.get("skipped", 0) or 0),
+        "failed":       int(body.get("failed", 0) or 0),
+        "updated_at":   datetime.utcnow().isoformat() + "Z",
+    }
+    status_path.write_text(json.dumps(payload), encoding="utf-8")
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/api/status", methods=["GET"])
+@require_login
+def get_live_status():
+    """Return live backup progress for the signed-in user's dashboard."""
+    status_path = g.backup_root / "reports" / "live_status.json"
+    if not status_path.exists():
+        return jsonify({"status": "idle", "active": False}), 200
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+        updated = datetime.fromisoformat(data.get("updated_at", "").rstrip("Z"))
+        age_sec = (datetime.utcnow() - updated).total_seconds()
+        data["active"] = (data.get("status") == "running" and age_sec < 120)
+        return jsonify(data), 200
+    except Exception:
+        return jsonify({"status": "idle", "active": False}), 200
+
+
+@app.route("/report/pdf", methods=["GET"])
+@require_login
+def report_pdf():
+    """Generate a printable/signed PDF forensic acquisition summary."""
+    if not HAS_REPORTLAB:
+        return jsonify({"ok": False, "error": "reportlab not installed on server"}), 500
+
+    rep = _build_report()
+    manifest_idx = _load_manifest_for(g.backup_root)
+
+    # Latest device_info summary
+    dev_summary = {}
+    dev_dir = g.backup_root / "device_info"
+    if dev_dir.exists():
+        dev_files = sorted(dev_dir.glob("device_info_*.json"), reverse=True)
+        if dev_files:
+            try:
+                d = json.loads(dev_files[0].read_text(encoding="utf-8"))
+                rows = d.get("data") or []
+                if rows and isinstance(rows[0], dict):
+                    dev_summary = rows[0]
+            except Exception:
+                pass
+
+    manifest_path = g.backup_root / "reports" / "sha256_manifest.txt"
+    manifest_sig = hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.exists() else hashlib.sha256(b"empty").hexdigest()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=36)
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("<b>PixelVault — Forensic Acquisition Report</b>", styles["Title"]),
+        Spacer(1, 6),
+        Paragraph(f"Generated: {rep['generated']} &nbsp;|&nbsp; Operator: <b>{rep['user']}</b> ({rep['user_id']})", styles["Normal"]),
+        Spacer(1, 12),
+    ]
+
+    meta_rows = [
+        ["Field", "Value"],
+        ["Operator / Account", f"{rep['user']} ({rep['user_id']})"],
+        ["Device Model", f"{dev_summary.get('manufacturer', '')} {dev_summary.get('model', 'Unknown')}".strip()],
+        ["Android / API", f"{dev_summary.get('android_version', dev_summary.get('android', 'N/A'))} (API {dev_summary.get('api_level', 'N/A')})"],
+        ["Build Fingerprint", str(dev_summary.get("fingerprint", "N/A"))[:72]],
+        ["Total Files", str(rep["totals"]["files"])],
+        ["Total Size", f"{rep['totals']['size_mb']} MB"],
+        ["Verified SHA-256 Hashes", str(rep["totals"]["known_hashes"])],
+        ["Manifest Integrity SHA-256", manifest_sig],
+    ]
+    t_meta = Table(meta_rows, colWidths=[170, 370])
+    t_meta.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+    ]))
+    story.extend([t_meta, Spacer(1, 14), Paragraph("<b>Category Breakdown</b>", styles["Heading2"]), Spacer(1, 4)])
+
+    cat_rows = [["Category", "Files", "Size (MB)", "Last Upload"]]
+    for sub, info in rep["categories"].items():
+        if info["count"] > 0:
+            cat_rows.append([sub, str(info["count"]), str(info["size_mb"]), info["last_upload"] or "-"])
+    if len(cat_rows) == 1:
+        cat_rows.append(["(No files acquired yet)", "0", "0", "-"])
+    t_cat = Table(cat_rows, colWidths=[180, 70, 80, 210])
+    t_cat.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+    ]))
+    story.extend([t_cat, Spacer(1, 14), Paragraph("<b>SHA-256 Chain-of-Custody Manifest (First 150)</b>", styles["Heading2"]), Spacer(1, 4)])
+
+    hash_rows = [["Stored Path", "SHA-256 Digest"]]
+    for sha, rel in list(manifest_idx.items())[:150]:
+        hash_rows.append([rel[:48], sha])
+    if len(hash_rows) == 1:
+        hash_rows.append(["(Empty manifest)", "-"])
+    t_hash = Table(hash_rows, colWidths=[210, 330])
+    t_hash.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME", (1, 1), (1, -1), "Courier"),
+        ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+    ]))
+    story.append(t_hash)
+
+    doc.build(story)
+    buf.seek(0)
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "export_pdf", f"{rep['totals']['files']} files")
+    fname = f"PixelVault_Forensic_Report_{g.user['username']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    return send_file(buf, mimetype="application/pdf", as_attachment=True, download_name=fname)
+
+
+def _dms_to_deg(val, ref) -> float | None:
+    try:
+        if not val or len(val) < 3:
+            return None
+        def _r(x):
+            if isinstance(x, tuple):
+                return float(x[0]) / float(x[1]) if x[1] else 0.0
+            if hasattr(x, "numerator") and hasattr(x, "denominator"):
+                return float(x.numerator) / float(x.denominator) if x.denominator else 0.0
+            return float(x)
+        d, m, s = _r(val[0]), _r(val[1]), _r(val[2])
+        deg = d + m / 60.0 + s / 3600.0
+        if isinstance(ref, bytes):
+            ref = ref.decode("utf-8", errors="ignore")
+        ref_str = str(ref or "").strip().upper().strip("\x00")
+        if ref_str in ("S", "W"):
+            deg = -deg
+        if not (-180.0 <= deg <= 180.0):
+            return None
+        return round(deg, 6)
+    except Exception:
+        return None
+
+
+def _extract_exif_meta(p: Path) -> dict:
+    """Extract camera, timestamp, and GPS coordinates using modern Pillow getexif() + IFDs."""
+    info = {
+        "camera": "",
+        "taken_at": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "lat": None,
+        "lon": None,
+        "resolution": "",
+    }
+    try:
+        with Image.open(p) as im:
+            info["resolution"] = f"{im.width}x{im.height}"
+            exif_obj = im.getexif() if hasattr(im, "getexif") else None
+            base_tags = {}
+            exif_ifd = {}
+            gps_ifd = {}
+            if exif_obj:
+                base_tags = {ExifTags.TAGS.get(k, k): v for k, v in exif_obj.items()}
+                try:
+                    raw_exif_ifd = exif_obj.get_ifd(0x8769)
+                    exif_ifd = {ExifTags.TAGS.get(k, k): v for k, v in raw_exif_ifd.items()}
+                except Exception:
+                    pass
+                try:
+                    raw_gps_ifd = exif_obj.get_ifd(0x8825)
+                    gps_ifd = {ExifTags.GPSTAGS.get(k, k): v for k, v in raw_gps_ifd.items()}
+                except Exception:
+                    pass
+
+            # Fallback to deprecated _getexif() if modern IFDs returned empty
+            if not gps_ifd and hasattr(im, "_getexif"):
+                legacy = im._getexif()
+                if legacy:
+                    leg_tags = {ExifTags.TAGS.get(k, k): v for k, v in legacy.items()}
+                    base_tags = {**leg_tags, **base_tags}
+                    gps_raw = leg_tags.get("GPSInfo")
+                    if isinstance(gps_raw, dict):
+                        gps_ifd = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_raw.items()}
+
+            def _clean(v):
+                if isinstance(v, bytes):
+                    v = v.decode("utf-8", errors="ignore")
+                return str(v or "").strip().strip("\x00")
+
+            make = _clean(base_tags.get("Make"))
+            model = _clean(base_tags.get("Model"))
+            info["camera"] = f"{make} {model}".strip()
+
+            dt = _clean(exif_ifd.get("DateTimeOriginal") or base_tags.get("DateTimeOriginal") or base_tags.get("DateTime"))
+            if dt and len(dt) >= 10:
+                info["taken_at"] = dt.replace(":", "-", 2)
+
+            if gps_ifd:
+                lat = _dms_to_deg(gps_ifd.get("GPSLatitude"), gps_ifd.get("GPSLatitudeRef"))
+                lon = _dms_to_deg(gps_ifd.get("GPSLongitude"), gps_ifd.get("GPSLongitudeRef"))
+                if lat is not None and lon is not None and not (lat == 0.0 and lon == 0.0):
+                    info["lat"] = lat
+                    info["lon"] = lon
+    except Exception:
+        pass
+    return info
+
+
+@app.route("/api/exif", methods=["GET"])
+@require_login
+def api_exif():
+    """Extract EXIF metadata & GPS coordinates from backed-up/recovered photos."""
+    items = []
+    if Image is None:
+        return jsonify({"items": [], "with_gps": 0, "error": "Pillow not installed"}), 200
+    scan_dirs = ["camera_dcim", "pictures", "screenshots", "wallpapers", "whatsapp", "telegram", "recovery/photos"]
+    img_exts = {".jpg", ".jpeg", ".png", ".webp", ".tiff", ".tif"}
+    for sub in scan_dirs:
+        d = g.backup_root / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if not p.is_file() or p.suffix.lower() not in img_exts:
+                continue
+            exif_meta = _extract_exif_meta(p)
+            items.append({
+                "category": sub,
+                "name": p.name,
+                "url": f"/download/{sub}/{p.name}",
+                **exif_meta,
+            })
+            if len(items) >= 400:
+                break
+        if len(items) >= 400:
+            break
+    items.sort(key=lambda x: (x["lat"] is None, x["taken_at"]), reverse=False)
+    return jsonify({"items": items, "with_gps": sum(1 for i in items if i["lat"] is not None)}), 200
+
+
+@app.route("/map", methods=["GET"])
+@require_login
+def exif_map():
+    shell = _shell_context()
+    return render_template_string(MAP_HTML, nav="map", **shell)
+
+
+@app.route("/api/analytics", methods=["GET"])
+@require_login
+def api_analytics():
+    """Return normalized SMS & Call Log analytics for the signed-in user."""
+    def _latest_records(sub):
+        d = g.backup_root / sub
+        if not d.exists():
+            return []
+        files = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            return []
+        try:
+            payload = json.loads(files[0].read_text(encoding="utf-8"))
+            return payload.get("data") or []
+        except Exception:
+            return []
+
+    contacts = _latest_records("contacts")
+    name_map = {}
+    for c in contacts:
+        num = re.sub(r"\D", "", str(c.get("number", "")))[-10:]
+        nm = str(c.get("name", "")).strip()
+        if num and nm and nm != "Unknown":
+            name_map[num] = nm
+
+    sms_raw = _latest_records("sms")
+    calls_raw = _latest_records("call_logs")
+
+    sms_out = []
+    for s in sms_raw:
+        addr = str(s.get("address") or s.get("number") or "")
+        key = re.sub(r"\D", "", addr)[-10:]
+        sms_out.append({
+            "kind": "sms",
+            "number": addr,
+            "name": name_map.get(key, ""),
+            "direction": str(s.get("type") or "sms").lower(),
+            "date": str(s.get("received") or s.get("date") or ""),
+            "body": str(s.get("body") or ""),
+            "duration": 0,
+        })
+
+    calls_out = []
+    for c in calls_raw:
+        num = str(c.get("phone_number") or c.get("number") or "")
+        key = re.sub(r"\D", "", num)[-10:]
+        dur = int(c.get("duration", 0) or 0) if str(c.get("duration", "")).isdigit() else 0
+        calls_out.append({
+            "kind": "call",
+            "number": num,
+            "name": str(c.get("name") or name_map.get(key, "")),
+            "direction": str(c.get("type") or "call").lower(),
+            "date": str(c.get("date") or ""),
+            "body": f"Duration: {dur}s",
+            "duration": dur,
+        })
+
+    freq: dict[str, dict] = {}
+    for rec in sms_out + calls_out:
+        k = re.sub(r"\D", "", rec["number"])[-10:] or rec["number"] or "unknown"
+        ent = freq.setdefault(k, {"number": rec["number"], "name": rec["name"], "sms": 0, "calls": 0, "duration": 0})
+        if not ent["name"] and rec["name"]:
+            ent["name"] = rec["name"]
+        if rec["kind"] == "sms":
+            ent["sms"] += 1
+        else:
+            ent["calls"] += 1
+            ent["duration"] += rec["duration"]
+
+    top_contacts = sorted(freq.values(), key=lambda x: x["sms"] + x["calls"], reverse=True)[:15]
+    return jsonify({
+        "sms_count": len(sms_out),
+        "calls_count": len(calls_out),
+        "total_call_seconds": sum(c["duration"] for c in calls_out),
+        "top_contacts": top_contacts,
+        "records": (sms_out + calls_out)[:1500],
+    }), 200
+
+
+@app.route("/analytics", methods=["GET"])
+@require_login
+def analytics_page():
+    shell = _shell_context()
+    return render_template_string(ANALYTICS_HTML, nav="analytics", **shell)
+
+
+def _carve_raw_bytes(data: bytes, root: Path) -> list[dict]:
+    """Carve JPEG, PNG, and MP4 signatures from a raw binary image/dump."""
+    carved: list[dict] = []
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    existing = _load_manifest_for(root)
+
+    def _save_carved(blob: bytes, ext: str, subdir: str):
+        if len(blob) < 1024 or len(blob) > 50 * 1024 * 1024:
+            return
+        sha = hashlib.sha256(blob).hexdigest()
+        if sha in existing:
+            return
+        existing[sha] = f"{subdir}/carved_{ts}_{len(carved)+1}.{ext}"
+        fname = f"carved_{ts}_{uuid.uuid4().hex[:6]}.{ext}"
+        dest = root / subdir / fname
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(blob)
+        _append_manifest_for(root, sha, f"{subdir}/{fname}")
+        _append_csv_for(root, {
+            "timestamp": ts, "original_name": fname, "saved_name": fname,
+            "category": subdir, "size_bytes": len(blob), "orig_size": len(blob),
+            "sha256": sha, "client_mtime": "", "orig_path": "raw_carve",
+        })
+        carved.append({"name": fname, "category": subdir, "size_kb": round(len(blob) / 1024, 1), "sha256": sha})
+
+    # JPEG carving (FF D8 FF ... FF D9)
+    pos = 0
+    while len(carved) < 200:
+        start = data.find(b"\xff\xd8\xff", pos)
+        if start == -1:
+            break
+        end = data.find(b"\xff\xd9", start + 3)
+        if end == -1 or (end - start) > 20 * 1024 * 1024:
+            pos = start + 3
+            continue
+        _save_carved(data[start:end + 2], "jpg", "recovery/photos")
+        pos = end + 2
+
+    # PNG carving (89 50 4E 47 0D 0A 1A 0A ... IEND AE 42 60 82)
+    pos = 0
+    png_end_sig = b"IEND\xaeB`\x82"
+    while len(carved) < 250:
+        start = data.find(b"\x89PNG\r\n\x1a\n", pos)
+        if start == -1:
+            break
+        end = data.find(png_end_sig, start + 8)
+        if end == -1 or (end - start) > 20 * 1024 * 1024:
+            pos = start + 8
+            continue
+        _save_carved(data[start:end + len(png_end_sig)], "png", "recovery/photos")
+        pos = end + len(png_end_sig)
+
+    return carved
+
+
+@app.route("/carve", methods=["GET"])
+@require_login
+def carve_page():
+    shell = _shell_context()
+    return render_template_string(CARVE_HTML, nav="carve", **shell)
+
+
+@app.route("/api/carve", methods=["POST"])
+@require_login
+def api_carve():
+    """Carve JPEG/PNG photos from an uploaded raw SD/storage dump (.img/.raw/.dd/.bin)."""
+    if "file" not in request.files:
+        return jsonify({"ok": False, "error": "Missing raw image file"}), 400
+    f = request.files["file"]
+    raw = f.read(150 * 1024 * 1024)
+    carved = _carve_raw_bytes(raw, g.backup_root)
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "raw_carve", f"{len(carved)} carved from {f.filename}")
+    return jsonify({"ok": True, "count": len(carved), "carved": carved}), 200
+
+
+@app.route("/restore", methods=["GET"])
+@require_login
+def restore_page():
+    """Guided restore page for contacts (.vcf), APKs, and media."""
+    shell = _shell_context()
+    contacts_dir = g.backup_root / "contacts"
+    vcf_files = sorted([p.name for p in contacts_dir.glob("*.vcf")], reverse=True) if contacts_dir.exists() else []
+    apks_dir = g.backup_root / "apks"
+    apk_files = sorted([p.name for p in apks_dir.glob("*.apk")], reverse=True) if apks_dir.exists() else []
+    return render_template_string(RESTORE_HTML, nav="restore", vcf_files=vcf_files, apk_files=apk_files, **shell)
+
+
 @app.route("/download/zip", methods=["GET"])
 @require_login
 def download_zip():
-    """Stream the logged-in user's backup folder as a ZIP archive."""
+    """Stream the logged-in user's backup folder as a ZIP (optionally AES-256 encrypted with ?password=)."""
     sub = request.args.get("category", "").strip()
+    pwd = request.args.get("password", "").strip()
     if sub:
         if ".." in sub or sub.startswith("/"):
             abort(400)
@@ -973,35 +1429,34 @@ def download_zip():
     else:
         root = g.backup_root
         zip_name = f"{g.user['username']}_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "download_zip", sub or "all")
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "download_zip", f"{sub or 'all'}{' (encrypted)' if pwd else ''}")
 
-    def generate():
-        buf = io.BytesIO()
+    buf = io.BytesIO()
+    if pwd and pyzipper is not None:
+        with pyzipper.AESZipFile(buf, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
+            zf.setpassword(pwd.encode("utf-8"))
+            for path in root.rglob("*"):
+                if not path.is_file() or "reports" in path.parts:
+                    continue
+                zf.write(path, path.relative_to(g.backup_root))
+    else:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             for path in root.rglob("*"):
-                if not path.is_file():
+                if not path.is_file() or "reports" in path.parts:
                     continue
-                if "reports" in path.parts:
-                    continue
-                arc_name = path.relative_to(g.backup_root)
-                zf.write(path, arc_name)
-        buf.seek(0)
-        yield buf.read()
+                zf.write(path, path.relative_to(g.backup_root))
+    buf.seek(0)
 
-    log.info("[%s] ZIP download requested: %s", g.user["username"], zip_name)
-    return app.response_class(
-        generate(),
-        mimetype="application/zip",
-        headers={
-            "Content-Disposition": f'attachment; filename="{zip_name}"',
-            "X-Accel-Buffering": "no",
-        },
-    )
+    log.info("[%s] ZIP download requested: %s (encrypted=%s)", g.user["username"], zip_name, bool(pwd))
+    return send_file(buf, mimetype="application/zip", as_attachment=True, download_name=zip_name)
 
 
-# ── ngrok URL detection ────────────────────────────────────────────────────────
+# ── Public / Tunnel URL detection ─────────────────────────────────────────────
 
 def get_ngrok_url() -> str:
+    env_url = os.environ.get("PUBLIC_URL") or os.environ.get("CLOUDFLARE_TUNNEL_URL")
+    if env_url:
+        return env_url.strip().rstrip("/")
     try:
         with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=2) as r:
             data = json.loads(r.read())
@@ -1372,6 +1827,18 @@ _APP_SIDEBAR = """
       <a class="sb-link {{ 'active' if nav == 'report' else '' }}" href="/report">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg><span>Audit Report</span></span>
       </a>
+      <a class="sb-link {{ 'active' if nav == 'map' else '' }}" href="/map">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg><span>EXIF &amp; GPS Map</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'analytics' else '' }}" href="/analytics">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg><span>Comms Analytics</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'carve' else '' }}" href="/carve">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg><span>Raw Image Carver</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'restore' else '' }}" href="/restore">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span>Restore Vault</span></span>
+      </a>
       <div class="sb-sec">Quick Channels</div>
       {% for ch in ['camera_dcim', 'contacts', 'sms', 'call_logs', 'whatsapp', 'recovery/photos'] %}
       <a class="sb-link" href="/viewer?category={{ ch }}">
@@ -1660,6 +2127,12 @@ footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);displ
       </div>
       <div class="topbar-right">
         """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/report/pdf" data-tooltip="Download signed PDF summary">
+          <span>PDF Report</span>
+        </a>
+        <button type="button" class="btn btn-secondary" onclick="document.getElementById('encZipModal').classList.add('open')" data-tooltip="AES-256 encrypted archive">
+          <span>Encrypted ZIP</span>
+        </button>
         <a class="btn btn-secondary" href="/download/zip" data-tooltip="Download full archive">
           <svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
           <span>Export ZIP</span>
@@ -1716,6 +2189,14 @@ footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);displ
         <span>All backed-up artifacts, recovered media, and reports for {{ username }} have been permanently purged.</span>
       </div>
       {% endif %}
+
+      <div id="liveProgress" class="panel" style="display:none;margin-bottom:16px">
+        <div class="panel-head" style="margin-bottom:8px">
+          <div class="panel-title"><span class="pulse-dot"></span><span id="lpTitle">Backup running…</span></div>
+          <span id="lpStats" class="panel-sub mono"></span>
+        </div>
+        <div id="lpFile" class="mono" style="font-size:.76rem;color:var(--text-secondary)"></div>
+      </div>
 
       {% set active_cats = groups.values()|selectattr('count','gt',0)|list|length %}
       <section class="stats">
@@ -1923,6 +2404,41 @@ footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);displ
     </div>
   </div>
 </div>
+
+<div id="encZipModal" class="modal" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="modal-box">
+    <div class="modal-head"><h3>Download AES-256 Encrypted ZIP</h3></div>
+    <p>Protect your exported vault with an AES-256 password before downloading.</p>
+    <form method="GET" action="/download/zip">
+      <input class="input" type="password" name="password" required minlength="4" placeholder="Enter ZIP password" style="width:100%;margin-bottom:16px">
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="document.getElementById('encZipModal').classList.remove('open')">Cancel</button>
+        <button type="submit" class="btn btn-primary" onclick="document.getElementById('encZipModal').classList.remove('open')">Download Encrypted ZIP</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+async function pollLiveStatus(){
+  try{
+    const r=await fetch('/api/status');
+    const d=await r.json();
+    const box=document.getElementById('liveProgress');
+    if(!box) return;
+    if(d.active){
+      box.style.display='block';
+      document.getElementById('lpTitle').innerText='Live Backup · '+(d.phase||'Running');
+      document.getElementById('lpStats').innerText='Uploaded: '+d.uploaded+' · Skipped: '+d.skipped+' · Failed: '+d.failed;
+      document.getElementById('lpFile').innerText=d.current_file?('Current: '+d.current_file):'Scanning…';
+    } else {
+      box.style.display='none';
+    }
+  }catch(e){}
+}
+pollLiveStatus();
+setInterval(pollLiveStatus, 2500);
+</script>
 
 <div id="pvToast" class="toast"></div>
 
@@ -2521,6 +3037,7 @@ REPORT_HTML = """<!DOCTYPE html>
           <h1>Acquisition audit</h1>
           <p>Integrity summary for {{ report.user }} · generated {{ report.generated }}</p>
         </div>
+        <a class="btn btn-primary" href="/report/pdf">Download Signed PDF</a>
       </div>
       <section class="stats">
         <div class="stat"><div class="stat-lbl">Artifacts</div><div class="stat-val tabular">{{ report.totals.files }}</div></div>
@@ -2562,6 +3079,312 @@ REPORT_HTML = """<!DOCTYPE html>
         </table>
       </section>
       {% endif %}
+    </main>
+  </div>
+</div>
+<script>""" + _UI_SCRIPT + """</script>
+</body>
+</html>"""
+
+MAP_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>EXIF &amp; GPS Map · PixelVault</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+""" + _UI_CSS + """
+#map{height:430px;border-radius:var(--radius-md);border:1px solid var(--border);margin-bottom:18px;z-index:1}
+.exif-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.exif-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden}
+.exif-card img{width:100%;height:135px;object-fit:cover;display:block;background:var(--bg-muted)}
+.exif-body{padding:10px;font-size:.75rem;color:var(--text-secondary)}
+.exif-name{font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px}
+</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>EXIF &amp; GPS Map</strong></div>
+      </div>
+      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+    </header>
+    <main class="app-content">
+      <div class="page-head">
+        <div><h1>EXIF Metadata &amp; GPS Map</h1><p id="gpsSummary">Scanning photos for camera &amp; GPS coordinates…</p></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button type="button" class="btn btn-primary btn-sm" id="btnExifAll" onclick="setExifFilter('all')">All Photos</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnExifGps" onclick="setExifFilter('gps')">GPS Tagged Only</button>
+        </div>
+      </div>
+      <div id="map"></div>
+      <div id="exifGrid" class="exif-grid"></div>
+    </main>
+  </div>
+</div>
+<script>
+""" + _UI_SCRIPT + """
+let EXIF_ITEMS = [];
+let EXIF_FILTER = 'all';
+let LEAFLET_MAP = null;
+let MARKERS = [];
+
+function esc(s){
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function setExifFilter(mode){
+  EXIF_FILTER = mode;
+  document.getElementById('btnExifAll').className = 'btn btn-sm ' + (mode === 'all' ? 'btn-primary' : 'btn-secondary');
+  document.getElementById('btnExifGps').className = 'btn btn-sm ' + (mode === 'gps' ? 'btn-primary' : 'btn-secondary');
+  renderExif();
+}
+
+function focusGps(lat, lon){
+  if (LEAFLET_MAP) {
+    LEAFLET_MAP.setView([lat, lon], 15);
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  }
+}
+
+function renderExif(){
+  const grid = document.getElementById('exifGrid');
+  const shown = EXIF_FILTER === 'gps' ? EXIF_ITEMS.filter(i => i.lat !== null && i.lon !== null) : EXIF_ITEMS;
+  if (!shown.length) {
+    grid.innerHTML = '<div style="grid-column:1/-1;padding:32px;text-align:center;color:var(--text-muted);border:1px dashed var(--border);border-radius:var(--radius-md)">' +
+      (EXIF_ITEMS.length ? 'No photos with GPS coordinates found. Try switching to <strong>All Photos</strong>.' : 'No photos in your vault yet. Run a backup (Camera Roll / Recovery) and refresh this page.') +
+      '</div>';
+    return;
+  }
+  grid.innerHTML = shown.map(it => {
+    const hasGps = it.lat !== null && it.lon !== null;
+    const osmUrl = hasGps ? ('https://www.openstreetmap.org/?mlat=' + it.lat + '&mlon=' + it.lon + '#map=15/' + it.lat + '/' + it.lon) : '';
+    return '<div class="exif-card">' +
+      '<a href="' + esc(it.url) + '" target="_blank"><img src="' + esc(it.url) + '" loading="lazy" alt="' + esc(it.name) + '"></a>' +
+      '<div class="exif-body">' +
+      '<div class="exif-name" title="' + esc(it.name) + '">' + esc(it.name) + '</div>' +
+      '<div>' + esc(it.camera || 'Unknown camera') + (it.resolution ? (' · ' + esc(it.resolution)) : '') + '</div>' +
+      '<div class="mono">' + esc(it.taken_at) + '</div>' +
+      (hasGps
+        ? '<div class="mono" style="margin-top:4px"><a href="javascript:void(0)" onclick="focusGps(' + it.lat + ',' + it.lon + ')" style="color:var(--text);text-decoration:underline">' + it.lat + ', ' + it.lon + '</a> · <a href="' + osmUrl + '" target="_blank" style="text-decoration:underline">OSM</a></div>'
+        : '<div class="mono" style="margin-top:4px;color:var(--text-muted)">No GPS tag</div>') +
+      '</div></div>';
+  }).join('');
+}
+
+(async function(){
+  const summary = document.getElementById('gpsSummary');
+  try {
+    const res = await fetch('/api/exif');
+    const data = await res.json();
+    EXIF_ITEMS = data.items || [];
+    if (data.error) {
+      summary.innerText = 'Error: ' + data.error + ' — restart the server via ./start.sh so .venv is used.';
+    } else {
+      summary.innerText = EXIF_ITEMS.length + ' photo(s) scanned · ' + (data.with_gps || 0) + ' with GPS coordinates';
+    }
+    if (typeof L !== 'undefined') {
+      LEAFLET_MAP = L.map('map').setView([20.5937, 78.9629], 4);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(LEAFLET_MAP);
+      const bounds = [];
+      for (const it of EXIF_ITEMS) {
+        if (it.lat !== null && it.lon !== null) {
+          bounds.push([it.lat, it.lon]);
+          const m = L.marker([it.lat, it.lon]).addTo(LEAFLET_MAP).bindPopup('<b>' + esc(it.name) + '</b><br>' + esc(it.camera || '') + '<br>' + esc(it.taken_at) + '<br><a href="' + esc(it.url) + '" target="_blank">Open photo</a>');
+          MARKERS.push(m);
+        }
+      }
+      if (bounds.length) LEAFLET_MAP.fitBounds(bounds, {padding: [30, 30]});
+    } else {
+      document.getElementById('map').innerHTML = '<div style="padding:20px;color:var(--text-muted)">Map library could not load (offline?). Photo EXIF cards are still shown below.</div>';
+    }
+    renderExif();
+  } catch (err) {
+    summary.innerText = 'Failed to load EXIF data: ' + err;
+  }
+})();
+</script>
+</body>
+</html>"""
+
+ANALYTICS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>Comms Analytics · PixelVault</title>
+<style>
+""" + _UI_CSS + """
+.filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.data-table{width:100%;border-collapse:collapse;font-size:.8rem}
+.data-table th,.data-table td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left}
+.data-table th{color:var(--text-muted);font-weight:600}
+</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Comms Analytics</strong></div>
+      </div>
+      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+    </header>
+    <main class="app-content">
+      <div class="page-head"><div><h1>SMS &amp; Call Log Analytics</h1><p>Filter communications by number, direction, or call duration.</p></div></div>
+      <section class="stats">
+        <div class="stat"><div class="stat-lbl">Total SMS</div><div id="stSms" class="stat-val tabular">0</div></div>
+        <div class="stat"><div class="stat-lbl">Total Calls</div><div id="stCalls" class="stat-val tabular">0</div></div>
+        <div class="stat"><div class="stat-lbl">Call Duration</div><div id="stDur" class="stat-val tabular">0m</div></div>
+        <div class="stat"><div class="stat-lbl">Unique Contacts</div><div id="stTop" class="stat-val tabular">0</div></div>
+      </section>
+      <section class="panel" style="margin-bottom:18px">
+        <div class="panel-head"><div class="panel-title">Top Contacted Numbers</div></div>
+        <div id="topList" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
+      </section>
+      <section class="panel">
+        <div class="filters">
+          <input id="qNum" class="input" placeholder="Search number, name, or message…" oninput="renderRows()" style="flex:1;min-width:200px">
+          <select id="qKind" class="input" onchange="renderRows()"><option value="">All (SMS &amp; Calls)</option><option value="sms">SMS only</option><option value="call">Calls only</option></select>
+          <input id="qMinDur" class="input" type="number" min="0" placeholder="Min duration (sec)" oninput="renderRows()" style="width:160px">
+        </div>
+        <div style="overflow-x:auto">
+          <table class="data-table">
+            <thead><tr><th>Kind</th><th>Direction</th><th>Contact / Number</th><th>Date</th><th>Details</th></tr></thead>
+            <tbody id="commsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+""" + _UI_SCRIPT + """
+let ALL_RECS = [];
+function renderRows(){
+  const q = document.getElementById('qNum').value.toLowerCase();
+  const k = document.getElementById('qKind').value;
+  const md = parseInt(document.getElementById('qMinDur').value || '0', 10);
+  const tbody = document.getElementById('commsBody');
+  const filtered = ALL_RECS.filter(r => {
+    if (k && r.kind !== k) return false;
+    if (md > 0 && r.duration < md) return false;
+    if (q && !(r.number + ' ' + r.name + ' ' + r.body + ' ' + r.direction).toLowerCase().includes(q)) return false;
+    return true;
+  }).slice(0, 400);
+  tbody.innerHTML = filtered.map(r => '<tr><td class="mono">' + r.kind.toUpperCase() + '</td><td class="mono">' + r.direction + '</td><td><strong>' + (r.name || '') + '</strong> <span class="mono">' + r.number + '</span></td><td class="mono">' + r.date + '</td><td>' + (r.body || '').replace(/</g,'&lt;').slice(0,120) + '</td></tr>').join('') || '<tr><td colspan="5">No matching records.</td></tr>';
+}
+(async function(){
+  const res = await fetch('/api/analytics');
+  const d = await res.json();
+  document.getElementById('stSms').innerText = d.sms_count || 0;
+  document.getElementById('stCalls').innerText = d.calls_count || 0;
+  document.getElementById('stDur').innerText = Math.round((d.total_call_seconds || 0) / 60) + 'm';
+  document.getElementById('stTop').innerText = (d.top_contacts || []).length;
+  document.getElementById('topList').innerHTML = (d.top_contacts || []).map(t => '<button class="btn btn-secondary btn-sm" onclick="document.getElementById(\\'qNum\\').value=\\'' + (t.number||'').replace(/'/g,'') + '\\';renderRows()">' + (t.name || t.number) + ' (' + (t.sms + t.calls) + ')</button>').join('');
+  ALL_RECS = d.records || [];
+  renderRows();
+})();
+</script>
+</body>
+</html>"""
+
+CARVE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>Raw Image Carver · PixelVault</title>
+<style>""" + _UI_CSS + """</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Raw Image Carver</strong></div>
+      </div>
+      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+    </header>
+    <main class="app-content">
+      <div class="page-head"><div><h1>Raw Storage / SD Image Carver</h1><p>Upload a raw <code>.img</code>, <code>.dd</code>, or <code>.raw</code> dump (up to 150 MB) to carve deleted JPEG &amp; PNG files into <code>recovery/photos/</code>.</p></div></div>
+      <section class="panel">
+        <form id="carveForm" onsubmit="runCarve(event)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <input id="carveFile" type="file" name="file" required class="input" style="padding-top:6px">
+          <button type="submit" class="btn btn-primary">Start File Carving</button>
+        </form>
+        <div id="carveOut" style="margin-top:16px;font-size:.84rem"></div>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+""" + _UI_SCRIPT + """
+async function runCarve(e){
+  e.preventDefault();
+  const out = document.getElementById('carveOut');
+  out.innerText = 'Scanning binary signatures (JPEG/PNG)…';
+  const fd = new FormData(document.getElementById('carveForm'));
+  const res = await fetch('/api/carve', {method: 'POST', body: fd});
+  const d = await res.json();
+  if (!d.ok) { out.innerText = 'Error: ' + (d.error || 'Failed'); return; }
+  out.innerHTML = '<strong>Carved ' + d.count + ' file(s)</strong> into <code>recovery/photos/</code>. <a href="/viewer?category=recovery/photos" style="text-decoration:underline">Open Recovery Viewer →</a>';
+}
+</script>
+</body>
+</html>"""
+
+RESTORE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>Restore Vault · PixelVault</title>
+<style>""" + _UI_CSS + """</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Restore Vault</strong></div>
+      </div>
+      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+    </header>
+    <main class="app-content">
+      <div class="page-head"><div><h1>Restore Contacts, APKs &amp; Media</h1><p>One-click downloads and Android restore steps for your backed-up artifacts.</p></div></div>
+      <div class="split-row">
+        <section class="panel">
+          <div class="panel-head"><div class="panel-title">1. Restore Contacts (.vcf)</div></div>
+          <p style="font-size:.82rem;color:var(--text-secondary);margin:8px 0 12px">Download your cleaned <code>.vcf</code> card on Android and open it with the <strong>Contacts</strong> app to import all contacts.</p>
+          {% if vcf_files %}
+            <a class="btn btn-primary" href="/download/contacts/{{ vcf_files[0] }}" download>Download {{ vcf_files[0] }}</a>
+          {% else %}
+            <span style="font-size:.8rem;color:var(--text-muted)">No .vcf file backed up yet.</span>
+          {% endif %}
+        </section>
+        <section class="panel">
+          <div class="panel-head"><div class="panel-title">2. Reinstall Backed-up APKs ({{ apk_files|length }})</div></div>
+          <p style="font-size:.82rem;color:var(--text-secondary);margin:8px 0 12px">Download your APKs ZIP and install via Android Files app or <code>adb install-multiple</code>.</p>
+          {% if apk_files %}
+            <a class="btn btn-primary" href="/download/zip?category=apks">Download All APKs (ZIP)</a>
+          {% else %}
+            <span style="font-size:.8rem;color:var(--text-muted)">No APKs backed up yet.</span>
+          {% endif %}
+        </section>
+      </div>
     </main>
   </div>
 </div>
