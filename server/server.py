@@ -69,6 +69,8 @@ try:
 except ImportError:
     HAS_REPORTLAB = False
 
+import adb_backup
+
 from flask import (
     Flask, request, jsonify, g, session,
     redirect, url_for,
@@ -117,20 +119,23 @@ FILE_CATEGORY_DIRS = {
     "Other":        "other",
     "contacts":     "contacts",
     "APKs":         "apks",
-    "Recovery":        "recovery",
-    "Recovery_Photos": "recovery/photos",
-    "Recovery_Videos": "recovery/videos",
+    "Recovery":         "recovery",
+    "Recovery_Photos":  "recovery/photos",
+    "Recovery_Videos":  "recovery/videos",
+    "Activity_Logs":    "activity_logs",
 }
 
 # JSON-based categories (uploaded via POST /upload/json)
 JSON_CATEGORY_DIRS = {
-    "contacts":     "contacts",
-    "sms":          "sms",
-    "mms":          "sms",
-    "call_logs":    "call_logs",
-    "device_info":  "device_info",
-    "alarms_clock": "alarms_clock",
-    "apps":         "apps",
+    "contacts":         "contacts",
+    "sms":              "sms",
+    "mms":              "sms",
+    "call_logs":        "call_logs",
+    "device_info":      "device_info",
+    "alarms_clock":     "alarms_clock",
+    "apps":             "apps",
+    "activity_logs":    "activity_logs",
+    "app_usage_events": "activity_logs",
 }
 
 ALL_SUBDIRS = set(FILE_CATEGORY_DIRS.values()) | set(JSON_CATEGORY_DIRS.values()) | {"reports"}
@@ -819,7 +824,7 @@ def viewer():
     sections = [
         ("Media", ["camera_dcim", "pictures", "screenshots", "wallpapers", "videos", "whatsapp", "telegram"]),
         ("Recovery", ["recovery/photos", "recovery/videos", "recovery"]),
-        ("Personal Data", ["contacts", "sms", "call_logs", "alarms_clock", "device_info", "apps"]),
+        ("Personal Data", ["contacts", "sms", "call_logs", "alarms_clock", "device_info", "apps", "activity_logs"]),
         ("Files & Audio", ["audio", "ringtones", "downloads", "documents", "archives", "ebooks", "apks", "other"]),
     ]
 
@@ -1409,6 +1414,70 @@ def restore_page():
     return render_template_string(RESTORE_HTML, nav="restore", vcf_files=vcf_files, apk_files=apk_files, **shell)
 
 
+# ── ADB USB Backup Routes (for users without ESP32) ───────────────────────────
+
+@app.route("/adb", methods=["GET"])
+@require_login
+def adb_page():
+    """Dedicated ADB USB Backup webpage — supports all 21 backup & recovery categories."""
+    shell = _shell_context()
+    cat_groups: dict[str, list[dict]] = {}
+    for c in adb_backup.ALL_CATEGORIES:
+        cat_groups.setdefault(c["group"], []).append(c)
+    return render_template_string(
+        ADB_HTML,
+        nav="adb",
+        cat_groups=cat_groups,
+        total_cats=len(adb_backup.ALL_CATEGORIES),
+        **shell,
+    )
+
+
+@app.route("/api/adb/devices", methods=["GET"])
+@require_login
+def api_adb_devices():
+    return jsonify(adb_backup.list_devices()), 200
+
+
+@app.route("/api/adb/start", methods=["POST"])
+@require_login
+def api_adb_start():
+    body = request.get_json(silent=True, force=True) or {}
+    serial = str(body.get("serial", "")).strip()
+    categories = body.get("categories") or []
+    if not isinstance(categories, list):
+        return jsonify({"ok": False, "error": "categories must be a list"}), 400
+    ok, msg = adb_backup.start_job(
+        user_id=g.user["user_id"],
+        username=g.user["username"],
+        backup_root=g.backup_root,
+        serial=serial,
+        categories=categories,
+        callbacks={
+            "load_manifest": _load_manifest_for,
+            "append_manifest": _append_manifest_for,
+            "append_csv": _append_csv_for,
+            "append_activity": _append_activity_for,
+            "clean_contacts": _clean_contacts,
+            "write_contacts_vcf": _write_contacts_vcf,
+        },
+    )
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
+
+
+@app.route("/api/adb/stop", methods=["POST"])
+@require_login
+def api_adb_stop():
+    stopped = adb_backup.stop_job(g.user["user_id"])
+    return jsonify({"ok": stopped, "message": "Stopping ADB backup…" if stopped else "No active ADB backup."}), 200
+
+
+@app.route("/api/adb/status", methods=["GET"])
+@require_login
+def api_adb_status():
+    return jsonify(adb_backup.get_job_status(g.user["user_id"])), 200
+
+
 @app.route("/download/zip", methods=["GET"])
 @require_login
 def download_zip():
@@ -1816,6 +1885,9 @@ _APP_SIDEBAR = """
       <div class="sb-sec">Workspace</div>
       <a class="sb-link {{ 'active' if nav == 'overview' else '' }}" href="/">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg><span>Overview</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'adb' else '' }}" href="/adb">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/><path d="M12 2v4"/><path d="M9 6h6"/></svg><span>ADB USB Backup</span></span>
       </a>
       <a class="sb-link {{ 'active' if nav == 'explorer' else '' }}" href="/viewer">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span>Data Explorer</span></span>
@@ -3095,12 +3167,52 @@ MAP_HTML = """<!DOCTYPE html>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
 """ + _UI_CSS + """
-#map{height:430px;border-radius:var(--radius-md);border:1px solid var(--border);margin-bottom:18px;z-index:1}
-.exif-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
-.exif-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden}
-.exif-card img{width:100%;height:135px;object-fit:cover;display:block;background:var(--bg-muted)}
-.exif-body{padding:10px;font-size:.75rem;color:var(--text-secondary)}
-.exif-name{font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px}
+.map-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.map-panel{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-lg);padding:14px;box-shadow:var(--shadow-sm);margin-bottom:18px;
+}
+#map{height:430px;border-radius:var(--radius-md);border:1px solid var(--border);z-index:1;background:var(--bg-muted)}
+[data-theme="dark"] #map .leaflet-tile-pane{filter:brightness(.88) contrast(1.06) saturate(.85)}
+.exif-bar{
+  display:flex;align-items:center;justify-content:space-between;
+  gap:10px;flex-wrap:wrap;margin-bottom:14px;
+}
+.exif-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.exif-card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);overflow:hidden;box-shadow:var(--shadow-sm);
+  transition:border-color .15s,transform .12s;display:flex;flex-direction:column;
+}
+.exif-card:hover{border-color:var(--border-strong);transform:translateY(-1px)}
+.exif-thumb{position:relative;height:150px;background:var(--bg-muted);overflow:hidden;display:block}
+.exif-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.exif-tag{
+  position:absolute;top:8px;right:8px;
+  padding:2px 8px;border-radius:999px;font-size:.66rem;font-weight:600;
+  font-family:var(--font-mono);backdrop-filter:blur(6px);
+  background:rgba(9,9,11,.72);color:#fafafa;border:1px solid rgba(255,255,255,.15);
+}
+.exif-tag.gps{background:rgba(5,150,105,.9);border-color:rgba(255,255,255,.2)}
+.exif-body{padding:11px 12px;display:flex;flex-direction:column;gap:4px;font-size:.74rem;color:var(--text-secondary);flex:1}
+.exif-name{font-weight:600;font-size:.8rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.exif-meta-row{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--text-muted);font-size:.71rem}
+.exif-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  margin-top:auto;padding-top:8px;border-top:1px solid var(--border);font-size:.72rem;
+}
+.gps-link{
+  color:var(--text);font-family:var(--font-mono);font-size:.7rem;font-weight:500;
+  text-decoration:none;cursor:pointer;background:none;border:none;padding:0;
+}
+.gps-link:hover{text-decoration:underline}
+.empty-state{
+  grid-column:1/-1;padding:42px 24px;text-align:center;
+  background:var(--surface);border:1px dashed var(--border-strong);
+  border-radius:var(--radius-lg);color:var(--text-muted);font-size:.84rem;
+}
+@media(max-width:860px){.map-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.map-stats{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -3110,20 +3222,47 @@ MAP_HTML = """<!DOCTYPE html>
   <div class="app-main">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
         <div class="crumb"><span>PixelVault</span><span>/</span><strong>EXIF &amp; GPS Map</strong></div>
       </div>
-      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/files">Media Gallery</a>
+        <a class="btn btn-primary" href="/viewer?category=camera_dcim">Open DCIM</a>
+      </div>
     </header>
     <main class="app-content">
       <div class="page-head">
-        <div><h1>EXIF Metadata &amp; GPS Map</h1><p id="gpsSummary">Scanning photos for camera &amp; GPS coordinates…</p></div>
-        <div style="display:flex;gap:8px;align-items:center">
-          <button type="button" class="btn btn-primary btn-sm" id="btnExifAll" onclick="setExifFilter('all')">All Photos</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btnExifGps" onclick="setExifFilter('gps')">GPS Tagged Only</button>
+        <div>
+          <h1>EXIF Metadata &amp; GPS Map</h1>
+          <p id="gpsSummary">Scanning backed-up and recovered photos for camera, timestamp, and GPS metadata…</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="location.reload()">
+          <svg class="icon" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span>Rescan</span>
+        </button>
+      </div>
+
+      <section class="map-stats">
+        <div class="stat"><div class="stat-lbl">Photos Scanned</div><div id="exTotal" class="stat-val tabular">0</div></div>
+        <div class="stat"><div class="stat-lbl">GPS Tagged</div><div id="exGps" class="stat-val tabular" style="color:#059669">0</div></div>
+        <div class="stat"><div class="stat-lbl">Camera Models</div><div id="exCams" class="stat-val tabular">0</div></div>
+        <div class="stat"><div class="stat-lbl">Without GPS</div><div id="exNoGps" class="stat-val tabular">0</div></div>
+      </section>
+
+      <section class="map-panel">
+        <div id="map"></div>
+      </section>
+
+      <div class="exif-bar">
+        <input id="exifSearch" class="input" type="search" placeholder="Filter by filename, camera, or date…" oninput="renderExif()" style="width:280px;max-width:100%">
+        <div class="seg-ctrl">
+          <button type="button" class="seg-btn active" id="btnExifAll" onclick="setExifFilter('all')">All Photos</button>
+          <button type="button" class="seg-btn" id="btnExifGps" onclick="setExifFilter('gps')">GPS Tagged Only</button>
         </div>
       </div>
-      <div id="map"></div>
       <div id="exifGrid" class="exif-grid"></div>
     </main>
   </div>
@@ -3133,7 +3272,6 @@ MAP_HTML = """<!DOCTYPE html>
 let EXIF_ITEMS = [];
 let EXIF_FILTER = 'all';
 let LEAFLET_MAP = null;
-let MARKERS = [];
 
 function esc(s){
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -3141,8 +3279,8 @@ function esc(s){
 
 function setExifFilter(mode){
   EXIF_FILTER = mode;
-  document.getElementById('btnExifAll').className = 'btn btn-sm ' + (mode === 'all' ? 'btn-primary' : 'btn-secondary');
-  document.getElementById('btnExifGps').className = 'btn btn-sm ' + (mode === 'gps' ? 'btn-primary' : 'btn-secondary');
+  document.getElementById('btnExifAll').classList.toggle('active', mode === 'all');
+  document.getElementById('btnExifGps').classList.toggle('active', mode === 'gps');
   renderExif();
 }
 
@@ -3155,25 +3293,35 @@ function focusGps(lat, lon){
 
 function renderExif(){
   const grid = document.getElementById('exifGrid');
-  const shown = EXIF_FILTER === 'gps' ? EXIF_ITEMS.filter(i => i.lat !== null && i.lon !== null) : EXIF_ITEMS;
+  const q = (document.getElementById('exifSearch').value || '').toLowerCase();
+  const shown = EXIF_ITEMS.filter(function(i){
+    if (EXIF_FILTER === 'gps' && (i.lat === null || i.lon === null)) return false;
+    if (q && !(i.name + ' ' + i.camera + ' ' + i.taken_at + ' ' + i.category).toLowerCase().includes(q)) return false;
+    return true;
+  });
   if (!shown.length) {
-    grid.innerHTML = '<div style="grid-column:1/-1;padding:32px;text-align:center;color:var(--text-muted);border:1px dashed var(--border);border-radius:var(--radius-md)">' +
-      (EXIF_ITEMS.length ? 'No photos with GPS coordinates found. Try switching to <strong>All Photos</strong>.' : 'No photos in your vault yet. Run a backup (Camera Roll / Recovery) and refresh this page.') +
+    grid.innerHTML = '<div class="empty-state">' +
+      (EXIF_ITEMS.length ? 'No photos match the current filter. Try switching to <strong>All Photos</strong>.' : 'No photos in your vault yet. Back up Camera Roll or Recovery photos and click <strong>Rescan</strong>.') +
       '</div>';
     return;
   }
-  grid.innerHTML = shown.map(it => {
+  grid.innerHTML = shown.map(function(it){
     const hasGps = it.lat !== null && it.lon !== null;
     const osmUrl = hasGps ? ('https://www.openstreetmap.org/?mlat=' + it.lat + '&mlon=' + it.lon + '#map=15/' + it.lat + '/' + it.lon) : '';
     return '<div class="exif-card">' +
-      '<a href="' + esc(it.url) + '" target="_blank"><img src="' + esc(it.url) + '" loading="lazy" alt="' + esc(it.name) + '"></a>' +
+      '<a class="exif-thumb" href="' + esc(it.url) + '" target="_blank">' +
+        '<img src="' + esc(it.url) + '" loading="lazy" alt="' + esc(it.name) + '">' +
+        '<span class="exif-tag ' + (hasGps ? 'gps' : '') + '">' + (hasGps ? 'GPS' : esc(it.category.replace('_', ' '))) + '</span>' +
+      '</a>' +
       '<div class="exif-body">' +
-      '<div class="exif-name" title="' + esc(it.name) + '">' + esc(it.name) + '</div>' +
-      '<div>' + esc(it.camera || 'Unknown camera') + (it.resolution ? (' · ' + esc(it.resolution)) : '') + '</div>' +
-      '<div class="mono">' + esc(it.taken_at) + '</div>' +
-      (hasGps
-        ? '<div class="mono" style="margin-top:4px"><a href="javascript:void(0)" onclick="focusGps(' + it.lat + ',' + it.lon + ')" style="color:var(--text);text-decoration:underline">' + it.lat + ', ' + it.lon + '</a> · <a href="' + osmUrl + '" target="_blank" style="text-decoration:underline">OSM</a></div>'
-        : '<div class="mono" style="margin-top:4px;color:var(--text-muted)">No GPS tag</div>') +
+        '<div class="exif-name" title="' + esc(it.name) + '">' + esc(it.name) + '</div>' +
+        '<div class="exif-meta-row"><span>' + esc(it.camera || 'Unknown camera') + '</span><span class="mono">' + esc(it.resolution || '') + '</span></div>' +
+        '<div class="mono" style="font-size:.7rem;color:var(--text-muted)">' + esc(it.taken_at) + '</div>' +
+        '<div class="exif-foot">' +
+          (hasGps
+            ? '<button type="button" class="gps-link" onclick="focusGps(' + it.lat + ',' + it.lon + ')">' + it.lat + ', ' + it.lon + '</button><a href="' + osmUrl + '" target="_blank" style="color:var(--text-secondary);text-decoration:underline">OSM ↗</a>'
+            : '<span style="color:var(--text-muted)">No GPS tag</span><a href="' + esc(it.url) + '" download style="color:var(--text-secondary);text-decoration:underline">Download</a>') +
+        '</div>' +
       '</div></div>';
   }).join('');
 }
@@ -3184,10 +3332,16 @@ function renderExif(){
     const res = await fetch('/api/exif');
     const data = await res.json();
     EXIF_ITEMS = data.items || [];
+    const gpsCount = data.with_gps || 0;
+    const camSet = new Set(EXIF_ITEMS.map(i => i.camera).filter(Boolean));
+    document.getElementById('exTotal').innerText = EXIF_ITEMS.length;
+    document.getElementById('exGps').innerText = gpsCount;
+    document.getElementById('exCams').innerText = camSet.size;
+    document.getElementById('exNoGps').innerText = Math.max(0, EXIF_ITEMS.length - gpsCount);
     if (data.error) {
       summary.innerText = 'Error: ' + data.error + ' — restart the server via ./start.sh so .venv is used.';
     } else {
-      summary.innerText = EXIF_ITEMS.length + ' photo(s) scanned · ' + (data.with_gps || 0) + ' with GPS coordinates';
+      summary.innerText = EXIF_ITEMS.length + ' photo(s) indexed across camera, gallery, messaging & recovery · ' + gpsCount + ' plotted on map.';
     }
     if (typeof L !== 'undefined') {
       LEAFLET_MAP = L.map('map').setView([20.5937, 78.9629], 4);
@@ -3196,13 +3350,17 @@ function renderExif(){
       for (const it of EXIF_ITEMS) {
         if (it.lat !== null && it.lon !== null) {
           bounds.push([it.lat, it.lon]);
-          const m = L.marker([it.lat, it.lon]).addTo(LEAFLET_MAP).bindPopup('<b>' + esc(it.name) + '</b><br>' + esc(it.camera || '') + '<br>' + esc(it.taken_at) + '<br><a href="' + esc(it.url) + '" target="_blank">Open photo</a>');
-          MARKERS.push(m);
+          L.marker([it.lat, it.lon]).addTo(LEAFLET_MAP).bindPopup(
+            '<div style="font-size:12px;line-height:1.45"><b>' + esc(it.name) + '</b><br>' +
+            esc(it.camera || 'Unknown camera') + '<br>' +
+            esc(it.taken_at) + '<br>' +
+            '<a href="' + esc(it.url) + '" target="_blank">Open photo ↗</a></div>'
+          );
         }
       }
       if (bounds.length) LEAFLET_MAP.fitBounds(bounds, {padding: [30, 30]});
     } else {
-      document.getElementById('map').innerHTML = '<div style="padding:20px;color:var(--text-muted)">Map library could not load (offline?). Photo EXIF cards are still shown below.</div>';
+      document.getElementById('map').innerHTML = '<div style="padding:24px;color:var(--text-muted);font-size:.84rem">Map tiles unavailable (offline). Photo EXIF metadata is still listed below.</div>';
     }
     renderExif();
   } catch (err) {
@@ -3302,7 +3460,43 @@ CARVE_HTML = """<!DOCTYPE html>
 <head>
 """ + _UI_HEAD + """
 <title>Raw Image Carver · PixelVault</title>
-<style>""" + _UI_CSS + """</style>
+<style>
+""" + _UI_CSS + """
+.cv-layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:20px;align-items:start}
+.cv-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow-sm)}
+.dropzone{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  padding:42px 24px;border:1.5px dashed var(--border-strong);border-radius:var(--radius-md);
+  background:var(--bg-subtle);cursor:pointer;transition:border-color .15s,background-color .15s;
+}
+.dropzone:hover,.dropzone.drag{border-color:var(--text);background:var(--surface-hover)}
+.dz-icon{
+  width:46px;height:46px;border-radius:var(--radius-md);border:1px solid var(--border);
+  background:var(--surface);display:flex;align-items:center;justify-content:center;margin-bottom:12px;color:var(--text);
+}
+.dz-title{font-size:.92rem;font-weight:600;color:var(--text)}
+.dz-sub{font-size:.78rem;color:var(--text-muted);margin-top:4px}
+.dz-file{margin-top:12px;font-family:var(--font-mono);font-size:.76rem;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:4px 12px;display:none}
+.sig-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.sig-pill{font-family:var(--font-mono);font-size:.7rem;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary)}
+.cv-bar{height:4px;border-radius:999px;background:var(--bg-muted);overflow:hidden;margin-top:14px;display:none}
+.cv-bar-fill{height:100%;width:40%;background:var(--text);animation:cvSlide 1.2s ease-in-out infinite}
+@keyframes cvSlide{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
+.step-list{display:flex;flex-direction:column;gap:12px;margin-top:10px}
+.step-item{display:flex;gap:10px;align-items:flex-start;font-size:.8rem;color:var(--text-secondary);line-height:1.45}
+.step-num{
+  width:22px;height:22px;border-radius:50%;background:var(--bg-muted);border:1px solid var(--border);
+  display:flex;align-items:center;justify-content:center;font-size:.7rem;font-weight:700;color:var(--text);flex-shrink:0;
+}
+.cv-result{margin-top:18px;display:none}
+.cv-banner{
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
+  padding:12px 14px;border-radius:var(--radius-md);border:1px solid rgba(5,150,105,.35);
+  background:rgba(5,150,105,.08);color:#059669;font-size:.84rem;font-weight:600;margin-bottom:12px;
+}
+.cv-banner.err{border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.08);color:#dc2626}
+@media(max-width:960px){.cv-layout{grid-template-columns:1fr}}
+</style>
 </head>
 <body>
 <div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
@@ -3311,34 +3505,118 @@ CARVE_HTML = """<!DOCTYPE html>
   <div class="app-main">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
         <div class="crumb"><span>PixelVault</span><span>/</span><strong>Raw Image Carver</strong></div>
       </div>
-      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/viewer?category=recovery/photos">Open Recovery Folder</a>
+      </div>
     </header>
     <main class="app-content">
-      <div class="page-head"><div><h1>Raw Storage / SD Image Carver</h1><p>Upload a raw <code>.img</code>, <code>.dd</code>, or <code>.raw</code> dump (up to 150 MB) to carve deleted JPEG &amp; PNG files into <code>recovery/photos/</code>.</p></div></div>
-      <section class="panel">
-        <form id="carveForm" onsubmit="runCarve(event)" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-          <input id="carveFile" type="file" name="file" required class="input" style="padding-top:6px">
-          <button type="submit" class="btn btn-primary">Start File Carving</button>
-        </form>
-        <div id="carveOut" style="margin-top:16px;font-size:.84rem"></div>
-      </section>
+      <div class="page-head">
+        <div>
+          <h1>Raw Storage / SD Image Carver</h1>
+          <p>Scan binary disk images or raw dumps for deleted JPEG &amp; PNG file signatures and save recovered artifacts with SHA-256 verification.</p>
+        </div>
+      </div>
+
+      <div class="cv-layout">
+        <section class="cv-panel">
+          <form id="carveForm" onsubmit="runCarve(event)">
+            <label id="dropzone" class="dropzone" for="carveFile">
+              <div class="dz-icon">
+                <svg class="icon" style="width:22px;height:22px" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+              </div>
+              <div class="dz-title">Choose a raw image or drag &amp; drop it here</div>
+              <div class="dz-sub">Supports .img, .dd, .raw, .bin binary dumps · Max 150 MB per scan</div>
+              <div id="dzFile" class="dz-file"></div>
+              <input id="carveFile" type="file" name="file" required style="display:none" onchange="onFilePicked(this.files[0])">
+            </label>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px">
+              <div class="sig-row" style="margin-top:0">
+                <span class="sig-pill">JPEG · FF D8 FF → FF D9</span>
+                <span class="sig-pill">PNG · 89 50 4E 47 → IEND</span>
+              </div>
+              <button id="carveBtn" type="submit" class="btn btn-primary" style="height:38px;padding:0 18px">
+                <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <span>Start File Carving</span>
+              </button>
+            </div>
+          </form>
+
+          <div id="cvBar" class="cv-bar"><div class="cv-bar-fill"></div></div>
+
+          <div id="carveOut" class="cv-result"></div>
+        </section>
+
+        <aside class="cv-panel">
+          <div style="font-size:.9rem;font-weight:600;color:var(--text);margin-bottom:4px">How Signature Carving Works</div>
+          <p style="font-size:.78rem;color:var(--text-muted);line-height:1.45">Bypasses the filesystem table to recover intact media blocks directly from raw bytes.</p>
+          <div class="step-list">
+            <div class="step-item"><span class="step-num">1</span><div><strong>Binary Scan:</strong> Reads the uploaded dump and locates embedded JPEG &amp; PNG headers and footers.</div></div>
+            <div class="step-item"><span class="step-num">2</span><div><strong>Integrity Hash:</strong> Computes a SHA-256 digest for each carved artifact and skips duplicates already in your vault.</div></div>
+            <div class="step-item"><span class="step-num">3</span><div><strong>Vault Storage:</strong> Saves recovered photos into <code>recovery/photos/</code> and logs them to your audit CSV &amp; manifest.</div></div>
+          </div>
+        </aside>
+      </div>
     </main>
   </div>
 </div>
 <script>
 """ + _UI_SCRIPT + """
+function escHtml(s){
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function onFilePicked(f){
+  const el = document.getElementById('dzFile');
+  if (!f) { el.style.display = 'none'; return; }
+  el.style.display = 'inline-block';
+  el.innerText = f.name + ' · ' + (f.size / 1048576).toFixed(2) + ' MB';
+}
+const dz = document.getElementById('dropzone');
+['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+dz.addEventListener('drop', e => {
+  const f = e.dataTransfer.files[0];
+  if (f) {
+    document.getElementById('carveFile').files = e.dataTransfer.files;
+    onFilePicked(f);
+  }
+});
 async function runCarve(e){
   e.preventDefault();
   const out = document.getElementById('carveOut');
-  out.innerText = 'Scanning binary signatures (JPEG/PNG)…';
-  const fd = new FormData(document.getElementById('carveForm'));
-  const res = await fetch('/api/carve', {method: 'POST', body: fd});
-  const d = await res.json();
-  if (!d.ok) { out.innerText = 'Error: ' + (d.error || 'Failed'); return; }
-  out.innerHTML = '<strong>Carved ' + d.count + ' file(s)</strong> into <code>recovery/photos/</code>. <a href="/viewer?category=recovery/photos" style="text-decoration:underline">Open Recovery Viewer →</a>';
+  const bar = document.getElementById('cvBar');
+  const btn = document.getElementById('carveBtn');
+  out.style.display = 'block';
+  bar.style.display = 'block';
+  btn.disabled = true;
+  out.innerHTML = '<div style="font-size:.82rem;color:var(--text-secondary)">Scanning binary signatures (JPEG / PNG)…</div>';
+  try {
+    const fd = new FormData(document.getElementById('carveForm'));
+    const res = await fetch('/api/carve', {method: 'POST', body: fd});
+    const d = await res.json();
+    if (!d.ok) {
+      out.innerHTML = '<div class="cv-banner err">Error: ' + escHtml(d.error || 'Carving failed') + '</div>';
+      return;
+    }
+    let html = '<div class="cv-banner"><span>Carved ' + d.count + ' unique file(s) into recovery/photos/</span><a class="btn btn-primary btn-sm" href="/viewer?category=recovery/photos">Open Recovery Viewer →</a></div>';
+    if (d.carved && d.carved.length) {
+      html += '<div style="overflow-x:auto"><table class="data-table"><thead><tr><th>File</th><th>Size</th><th>SHA-256</th></tr></thead><tbody>' +
+        d.carved.map(c => '<tr><td class="mono">' + escHtml(c.name) + '</td><td class="tabular">' + c.size_kb + ' KB</td><td class="mono">' + escHtml((c.sha256 || '').slice(0, 16)) + '…</td></tr>').join('') +
+        '</tbody></table></div>';
+    }
+    out.innerHTML = html;
+  } catch (err) {
+    out.innerHTML = '<div class="cv-banner err">Upload failed: ' + escHtml(String(err)) + '</div>';
+  } finally {
+    bar.style.display = 'none';
+    btn.disabled = false;
+  }
 }
 </script>
 </body>
@@ -3349,7 +3627,44 @@ RESTORE_HTML = """<!DOCTYPE html>
 <head>
 """ + _UI_HEAD + """
 <title>Restore Vault · PixelVault</title>
-<style>""" + _UI_CSS + """</style>
+<style>
+""" + _UI_CSS + """
+.rs-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.rs-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.rs-card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow-sm);
+  display:flex;flex-direction:column;gap:12px;
+}
+.rs-head{display:flex;align-items:center;gap:10px}
+.rs-icon{
+  width:38px;height:38px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--bg-subtle);
+  display:flex;align-items:center;justify-content:center;color:var(--text);flex-shrink:0;
+}
+.rs-title{font-size:.94rem;font-weight:600;color:var(--text)}
+.rs-sub{font-size:.75rem;color:var(--text-muted)}
+.rs-desc{font-size:.8rem;color:var(--text-secondary);line-height:1.5}
+.rs-list{
+  border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--bg-subtle);max-height:175px;overflow-y:auto;
+}
+.rs-item{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 10px;border-bottom:1px solid var(--border);font-size:.75rem;
+}
+.rs-item:last-child{border-bottom:none}
+.rs-item span{font-family:var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-secondary)}
+.rs-item a{font-weight:600;color:var(--text);text-decoration:none;flex-shrink:0}
+.rs-item a:hover{text-decoration:underline}
+.rs-steps{
+  margin-top:4px;padding-top:10px;border-top:1px solid var(--border);
+  font-size:.74rem;color:var(--text-muted);line-height:1.6;
+}
+.rs-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto}
+@media(max-width:1080px){.rs-grid{grid-template-columns:1fr}}
+@media(max-width:760px){.rs-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
 </head>
 <body>
 <div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
@@ -3358,37 +3673,612 @@ RESTORE_HTML = """<!DOCTYPE html>
   <div class="app-main">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
         <div class="crumb"><span>PixelVault</span><span>/</span><strong>Restore Vault</strong></div>
       </div>
-      <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/viewer">Data Explorer</a>
+        <a class="btn btn-primary" href="/download/zip">Export Full ZIP</a>
+      </div>
     </header>
     <main class="app-content">
-      <div class="page-head"><div><h1>Restore Contacts, APKs &amp; Media</h1><p>One-click downloads and Android restore steps for your backed-up artifacts.</p></div></div>
-      <div class="split-row">
-        <section class="panel">
-          <div class="panel-head"><div class="panel-title">1. Restore Contacts (.vcf)</div></div>
-          <p style="font-size:.82rem;color:var(--text-secondary);margin:8px 0 12px">Download your cleaned <code>.vcf</code> card on Android and open it with the <strong>Contacts</strong> app to import all contacts.</p>
+      <div class="page-head">
+        <div>
+          <h1>Restore Contacts, APKs &amp; Media</h1>
+          <p>Download verified backup artifacts and follow the quick restore steps on your Android device.</p>
+        </div>
+      </div>
+
+      <section class="rs-stats">
+        <div class="stat"><div class="stat-lbl">Contact Cards (.vcf)</div><div class="stat-val tabular">{{ vcf_files|length }}</div></div>
+        <div class="stat"><div class="stat-lbl">APK Packages</div><div class="stat-val tabular">{{ apk_files|length }}</div></div>
+        <div class="stat"><div class="stat-lbl">Recovered Photos</div><div class="stat-val tabular">{{ groups.get('recovery/photos', {}).get('count', 0) }}</div></div>
+        <div class="stat"><div class="stat-lbl">Total Artifacts</div><div class="stat-val tabular">{{ grand_count }}</div></div>
+      </section>
+
+      <div class="rs-grid">
+        <section class="rs-card">
+          <div class="rs-head">
+            <div class="rs-icon">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            </div>
+            <div>
+              <div class="rs-title">Contacts (.vcf)</div>
+              <div class="rs-sub">Cleaned &amp; deduplicated vCards</div>
+            </div>
+          </div>
+          <p class="rs-desc">Download your latest vCard on Android and tap it to import all saved contacts directly into Google Contacts.</p>
           {% if vcf_files %}
-            <a class="btn btn-primary" href="/download/contacts/{{ vcf_files[0] }}" download>Download {{ vcf_files[0] }}</a>
+          <div class="rs-list">
+            {% for vf in vcf_files[:8] %}
+            <div class="rs-item"><span title="{{ vf }}">{{ vf }}</span><a href="/download/contacts/{{ vf }}" download>Download</a></div>
+            {% endfor %}
+          </div>
+          <div class="rs-actions">
+            <a class="btn btn-primary" href="/download/contacts/{{ vcf_files[0] }}" download style="flex:1">Download Latest .vcf</a>
+          </div>
           {% else %}
-            <span style="font-size:.8rem;color:var(--text-muted)">No .vcf file backed up yet.</span>
+          <div class="rs-list"><div class="rs-item"><span>No .vcf cards backed up yet.</span></div></div>
           {% endif %}
+          <div class="rs-steps">1. Transfer or download the <code>.vcf</code> on Android.<br>2. Open <strong>Contacts → Settings → Import → .vcf file</strong>.</div>
         </section>
-        <section class="panel">
-          <div class="panel-head"><div class="panel-title">2. Reinstall Backed-up APKs ({{ apk_files|length }})</div></div>
-          <p style="font-size:.82rem;color:var(--text-secondary);margin:8px 0 12px">Download your APKs ZIP and install via Android Files app or <code>adb install-multiple</code>.</p>
+
+        <section class="rs-card">
+          <div class="rs-head">
+            <div class="rs-icon">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            </div>
+            <div>
+              <div class="rs-title">APK Packages</div>
+              <div class="rs-sub">{{ apk_files|length }} third-party app(s) archived</div>
+            </div>
+          </div>
+          <p class="rs-desc">Download individual APKs or export the entire package bundle as a ZIP to reinstall apps offline or via ADB.</p>
           {% if apk_files %}
-            <a class="btn btn-primary" href="/download/zip?category=apks">Download All APKs (ZIP)</a>
+          <div class="rs-list">
+            {% for af in apk_files[:12] %}
+            <div class="rs-item"><span title="{{ af }}">{{ af }}</span><a href="/download/apks/{{ af }}" download>APK</a></div>
+            {% endfor %}
+          </div>
+          <div class="rs-actions">
+            <a class="btn btn-primary" href="/download/zip?category=apks" style="flex:1">Download All APKs (ZIP)</a>
+          </div>
           {% else %}
-            <span style="font-size:.8rem;color:var(--text-muted)">No APKs backed up yet.</span>
+          <div class="rs-list"><div class="rs-item"><span>No APK packages backed up yet.</span></div></div>
           {% endif %}
+          <div class="rs-steps">Via Files app: allow <strong>Install unknown apps</strong>.<br>Via laptop: <code>adb install app.apk</code></div>
+        </section>
+
+        <section class="rs-card">
+          <div class="rs-head">
+            <div class="rs-icon">
+              <svg class="icon" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+            </div>
+            <div>
+              <div class="rs-title">Media, Recovery &amp; Vault</div>
+              <div class="rs-sub">Full archive &amp; forensic reports</div>
+            </div>
+          </div>
+          <p class="rs-desc">Restore your camera roll, WhatsApp media, documents, and recovered photos/videos in one clean ZIP archive.</p>
+          <div class="rs-list">
+            <div class="rs-item"><span>camera_dcim ({{ groups.get('camera_dcim', {}).get('count', 0) }})</span><a href="/download/zip?category=camera_dcim">ZIP</a></div>
+            <div class="rs-item"><span>whatsapp ({{ groups.get('whatsapp', {}).get('count', 0) }})</span><a href="/download/zip?category=whatsapp">ZIP</a></div>
+            <div class="rs-item"><span>recovery/photos ({{ groups.get('recovery/photos', {}).get('count', 0) }})</span><a href="/download/zip?category=recovery/photos">ZIP</a></div>
+            <div class="rs-item"><span>sms &amp; call_logs</span><a href="/analytics">Analytics</a></div>
+          </div>
+          <div class="rs-actions">
+            <a class="btn btn-primary" href="/download/zip" style="flex:1">Full Vault ZIP</a>
+            <a class="btn btn-secondary" href="/report/pdf">PDF Report</a>
+          </div>
+          <div class="rs-steps">Need encryption? Use <strong>Encrypted ZIP</strong> on the Overview dashboard for AES-256 protection.</div>
         </section>
       </div>
     </main>
   </div>
 </div>
 <script>""" + _UI_SCRIPT + """</script>
+</body>
+</html>"""
+
+ADB_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>ADB USB Backup · PixelVault</title>
+<style>
+""" + _UI_CSS + """
+.adb-layout{
+  display:grid;
+  grid-template-columns:minmax(0,1fr) 390px;
+  gap:20px;
+  align-items:start;
+}
+.adb-col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.adb-sticky{position:sticky;top:76px;display:flex;flex-direction:column;gap:16px}
+
+/* Panel refinement */
+.adb-panel{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius-lg);
+  padding:20px;
+  box-shadow:var(--shadow-sm);
+}
+.adb-panel-head{
+  display:flex;align-items:center;justify-content:space-between;
+  gap:12px;flex-wrap:wrap;margin-bottom:14px;
+}
+.adb-panel-title{
+  display:flex;align-items:center;gap:8px;
+  font-size:.9rem;font-weight:600;color:var(--text);letter-spacing:-0.01em;
+}
+.adb-panel-sub{font-size:.76rem;color:var(--text-muted)}
+
+/* Connected devices */
+.dev-empty{
+  display:flex;gap:14px;align-items:flex-start;
+  padding:16px;border:1px dashed var(--border-strong);
+  border-radius:var(--radius-md);background:var(--bg-subtle);
+}
+.dev-empty-icon{
+  width:38px;height:38px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--surface);
+  display:flex;align-items:center;justify-content:center;flex-shrink:0;
+  color:var(--text-secondary);
+}
+.dev-empty h4{font-size:.86rem;font-weight:600;color:var(--text);margin-bottom:3px}
+.dev-empty p{font-size:.78rem;color:var(--text-muted);line-height:1.5}
+.dev-steps{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.dev-step{
+  font-size:.72rem;font-weight:500;color:var(--text-secondary);
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:999px;padding:3px 9px;
+}
+.dev-list{display:flex;flex-direction:column;gap:8px}
+.dev-card{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-md);
+  background:var(--bg-subtle);cursor:pointer;transition:border-color .15s,background-color .15s;
+}
+.dev-card:hover{border-color:var(--border-strong);background:var(--surface-hover)}
+.dev-card.selected{border-color:var(--text);background:var(--surface)}
+.dev-card-l{display:flex;align-items:center;gap:12px;min-width:0}
+.dev-radio{width:16px;height:16px;accent-color:var(--text);cursor:pointer;flex-shrink:0}
+.dev-icon{
+  width:36px;height:36px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--surface);
+  display:flex;align-items:center;justify-content:center;color:var(--text);flex-shrink:0;
+}
+.dev-name{font-size:.86rem;font-weight:600;color:var(--text)}
+.dev-serial{font-family:var(--font-mono);font-size:.72rem;color:var(--text-muted);margin-top:1px}
+.dev-badge{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:4px 10px;border-radius:999px;font-size:.72rem;font-weight:600;
+  border:1px solid var(--border);background:var(--surface);color:var(--text-secondary);
+}
+.dev-badge.ok{color:#059669;border-color:rgba(5,150,105,.35);background:rgba(5,150,105,.08)}
+.dev-badge.warn{color:#d97706;border-color:rgba(217,119,6,.35);background:rgba(217,119,6,.08)}
+.dev-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+
+/* Preset toolbar */
+.preset-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.sel-count{
+  font-family:var(--font-mono);font-size:.72rem;font-weight:500;
+  padding:3px 9px;border-radius:999px;
+  border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary);
+}
+
+/* Category groups */
+.grp-block{margin-top:16px}
+.grp-block:first-of-type{margin-top:6px}
+.grp-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding-bottom:6px;margin-bottom:8px;border-bottom:1px solid var(--border);
+}
+.grp-title{
+  font-size:.71rem;font-weight:600;text-transform:uppercase;
+  letter-spacing:.06em;color:var(--text-muted);
+}
+.grp-toggle{
+  background:none;border:none;font-size:.72rem;font-weight:500;
+  color:var(--text-secondary);cursor:pointer;padding:2px 6px;border-radius:4px;
+}
+.grp-toggle:hover{color:var(--text);background:var(--bg-muted)}
+.adb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px}
+.cat-opt{
+  display:flex;align-items:flex-start;gap:10px;
+  padding:11px 12px;border:1px solid var(--border);border-radius:var(--radius-md);
+  background:var(--bg-subtle);cursor:pointer;
+  transition:border-color .14s,background-color .14s,box-shadow .14s;
+}
+.cat-opt:hover{border-color:var(--border-strong);background:var(--surface)}
+.cat-opt:has(input:checked){
+  border-color:var(--text);
+  background:var(--surface);
+  box-shadow:0 0 0 1px var(--text) inset;
+}
+.cat-opt input{
+  margin-top:2px;width:15px;height:15px;
+  accent-color:var(--text);cursor:pointer;flex-shrink:0;
+}
+.cat-opt .ct{font-size:.82rem;font-weight:600;color:var(--text);line-height:1.25}
+.cat-opt .cd{font-size:.72rem;color:var(--text-muted);margin-top:3px;line-height:1.35}
+
+/* Right sticky console */
+.run-head{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;
+}
+.run-status{
+  display:inline-flex;align-items:center;gap:8px;
+  font-size:.84rem;font-weight:600;color:var(--text);
+}
+.run-badge{
+  font-family:var(--font-mono);font-size:.7rem;font-weight:600;
+  text-transform:uppercase;letter-spacing:.05em;
+  padding:3px 8px;border-radius:999px;
+  border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary);
+}
+.run-badge.running{color:#059669;border-color:rgba(5,150,105,.35);background:rgba(5,150,105,.08)}
+.run-badge.done{color:#2563eb;border-color:rgba(37,99,235,.35);background:rgba(37,99,235,.08)}
+.run-badge.error{color:#dc2626;border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.08)}
+
+.run-bar{
+  height:4px;border-radius:999px;background:var(--bg-muted);
+  overflow:hidden;margin-bottom:14px;
+}
+.run-bar-fill{height:100%;width:0%;background:var(--text);border-radius:999px;transition:width .25s ease}
+.run-bar.indeterminate .run-bar-fill{
+  width:40%;animation:adbSlide 1.3s ease-in-out infinite;
+}
+@keyframes adbSlide{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
+
+.kpi-grid{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px;
+}
+.kpi{
+  border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--bg-subtle);padding:10px 12px;
+}
+.kpi-lbl{font-size:.69rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted);font-weight:600}
+.kpi-val{font-size:1.35rem;font-weight:700;color:var(--text);margin-top:2px;font-variant-numeric:tabular-nums}
+.kpi-val.err{color:#dc2626}
+.kpi-val.ok{color:#059669}
+
+.cur-file{
+  font-family:var(--font-mono);font-size:.72rem;color:var(--text-secondary);
+  background:var(--bg-subtle);border:1px solid var(--border);border-radius:var(--radius-sm);
+  padding:7px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:12px;
+  min-height:30px;display:flex;align-items:center;
+}
+.run-actions{display:flex;gap:8px}
+.run-actions .btn{flex:1;height:38px}
+
+/* Terminal log */
+.term{
+  background:#09090b;color:#d4d4d8;
+  border:1px solid #27272a;border-radius:var(--radius-md);
+  overflow:hidden;
+}
+.term-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:8px 12px;background:#111113;border-bottom:1px solid #27272a;
+  font-family:var(--font-mono);font-size:.7rem;color:#a1a1aa;
+}
+.term-dots{display:flex;gap:5px}
+.term-dots span{width:8px;height:8px;border-radius:50%;background:#3f3f46}
+.term-body{
+  padding:12px;font-family:var(--font-mono);font-size:.72rem;line-height:1.6;
+  height:290px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;
+}
+.ln-ok{color:#4ade80}
+.ln-err{color:#f87171}
+.ln-warn{color:#fbbf24}
+.ln-skip{color:#94a3b8}
+.ln-head{color:#60a5fa;font-weight:600}
+.ln-dim{color:#71717a}
+
+@media(max-width:1080px){
+  .adb-layout{grid-template-columns:1fr}
+  .adb-sticky{position:static}
+}
+@media(max-width:560px){
+  .adb-grid{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>ADB USB Backup</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/viewer">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          <span>Open Explorer</span>
+        </a>
+        <button type="button" class="btn btn-secondary" onclick="refreshDevices()">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span>Scan USB</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="app-content">
+      <div class="page-head">
+        <div>
+          <h1>ADB Wired USB Backup</h1>
+          <p>Direct USB acquisition for all {{ total_cats }} categories — ideal when no ESP32 BLE trigger is available. Files verify with SHA-256 and sync directly to your vault.</p>
+        </div>
+        <span class="sync-pill"><span class="pulse-dot"></span><span>Direct USB Mode</span></span>
+      </div>
+
+      <div class="adb-layout">
+        <!-- LEFT COLUMN: Device + Categories -->
+        <div class="adb-col">
+          <section class="adb-panel">
+            <div class="adb-panel-head">
+              <div class="adb-panel-title">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/><path d="M12 2v4"/><path d="M9 6h6"/></svg>
+                <span>Connected USB Device</span>
+              </div>
+              <span id="adbVer" class="adb-panel-sub mono">Checking ADB…</span>
+            </div>
+            <div id="deviceArea"></div>
+          </section>
+
+          <section class="adb-panel">
+            <div class="adb-panel-head">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <div class="adb-panel-title">
+                  <svg class="icon" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+                  <span>Backup &amp; Recovery Categories</span>
+                </div>
+                <span id="selCount" class="sel-count">{{ total_cats }} / {{ total_cats }} selected</span>
+              </div>
+              <div class="preset-bar">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="selectPreset('all')">All</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="selectPreset('data')">Personal Data</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="selectPreset('media')">Media &amp; Files</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="selectPreset('recovery')">Recovery</button>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="selectPreset('none')">Clear</button>
+              </div>
+            </div>
+
+            {% for grp, items in cat_groups.items() %}
+              <div class="grp-block">
+                <div class="grp-head">
+                  <span class="grp-title">{{ grp }} · {{ items|length }}</span>
+                  <button type="button" class="grp-toggle" onclick="toggleGroup('{{ grp }}')">Toggle group</button>
+                </div>
+                <div class="adb-grid">
+                  {% for c in items %}
+                  <label class="cat-opt">
+                    <input type="checkbox" class="adb-cat" value="{{ c.id }}" data-group="{{ c.group }}" checked onchange="updateSelCount()">
+                    <div>
+                      <div class="ct">{{ c.label }}</div>
+                      <div class="cd">{{ c.desc }}</div>
+                    </div>
+                  </label>
+                  {% endfor %}
+                </div>
+              </div>
+            {% endfor %}
+          </section>
+        </div>
+
+        <!-- RIGHT COLUMN: Sticky Execution Console -->
+        <aside class="adb-sticky">
+          <section class="adb-panel">
+            <div class="run-head">
+              <div class="run-status">
+                <span class="pulse-dot" id="adbDot" style="display:none"></span>
+                <span id="adbPhase">Ready</span>
+              </div>
+              <span id="adbBadge" class="run-badge">Idle</span>
+            </div>
+
+            <div class="run-bar" id="adbBar"><div class="run-bar-fill" id="adbBarFill"></div></div>
+
+            <div class="kpi-grid">
+              <div class="kpi"><div class="kpi-lbl">Saved</div><div id="stSaved" class="kpi-val ok">0</div></div>
+              <div class="kpi"><div class="kpi-lbl">Skipped</div><div id="stSkip" class="kpi-val">0</div></div>
+              <div class="kpi"><div class="kpi-lbl">Failed</div><div id="stFail" class="kpi-val err">0</div></div>
+              <div class="kpi"><div class="kpi-lbl">Records</div><div id="stRecs" class="kpi-val">0</div></div>
+            </div>
+
+            <div class="cur-file" id="adbCurFile" title="Current artifact">Waiting to start acquisition…</div>
+
+            <div class="run-actions">
+              <button type="button" id="adbStartBtn" class="btn btn-primary" onclick="startAdb()">
+                <svg class="icon" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+                <span>Start Backup</span>
+              </button>
+              <button type="button" id="adbStopBtn" class="btn btn-secondary" onclick="stopAdb()" style="display:none">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+                <span>Stop</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="term">
+            <div class="term-head">
+              <div class="term-dots"><span></span><span></span><span></span></div>
+              <span>adb acquisition log</span>
+              <span id="logCount">0 lines</span>
+            </div>
+            <div id="adbLog" class="term-body"><span class="ln-dim">Ready. Connect your Android device via USB (with USB debugging enabled), select categories, and click Start Backup.</span></div>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div id="pvToast" class="toast"></div>
+
+<script>
+""" + _UI_SCRIPT + """
+let SELECTED_SERIAL = '';
+
+function escHtml(s){
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function updateSelCount(){
+  const all = document.querySelectorAll('.adb-cat').length;
+  const chk = document.querySelectorAll('.adb-cat:checked').length;
+  document.getElementById('selCount').innerText = chk + ' / ' + all + ' selected';
+}
+
+function toggleGroup(grp){
+  const boxes = Array.from(document.querySelectorAll('.adb-cat')).filter(b => b.dataset.group === grp);
+  const allOn = boxes.every(b => b.checked);
+  boxes.forEach(b => b.checked = !allOn);
+  updateSelCount();
+}
+
+function selectPreset(mode){
+  document.querySelectorAll('.adb-cat').forEach(function(cb){
+    const g = cb.dataset.group;
+    if (mode === 'all') cb.checked = true;
+    else if (mode === 'none') cb.checked = false;
+    else if (mode === 'data') cb.checked = (g === 'Personal Data');
+    else if (mode === 'media') cb.checked = (g === 'Media' || g === 'Messaging' || g === 'Files & Apps');
+    else if (mode === 'recovery') cb.checked = (cb.value === 'RECOVERY');
+  });
+  updateSelCount();
+}
+
+async function refreshDevices(){
+  const area = document.getElementById('deviceArea');
+  const ver = document.getElementById('adbVer');
+  try {
+    const res = await fetch('/api/adb/devices');
+    const d = await res.json();
+    ver.innerText = d.adb_installed ? (d.adb_version || d.adb_path) : 'ADB missing';
+    if (!d.adb_installed) {
+      area.innerHTML = '<div class="dev-empty"><div class="dev-empty-icon"><svg class="icon" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg></div><div><h4>ADB Not Installed</h4><p>' + escHtml(d.error || 'Install android-platform-tools to enable wired backups.') + '</p></div></div>';
+      return;
+    }
+    const devs = d.devices || [];
+    if (!devs.length) {
+      SELECTED_SERIAL = '';
+      area.innerHTML = '<div class="dev-empty"><div class="dev-empty-icon"><svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/></svg></div><div><h4>No USB Device Detected</h4><p>Plug your Android phone into this computer with a data USB cable, then click <strong>Scan USB</strong>.</p><div class="dev-steps"><span class="dev-step">1. Enable Developer Options</span><span class="dev-step">2. Turn on USB Debugging</span><span class="dev-step">3. Tap Allow on Phone</span></div></div></div>';
+      return;
+    }
+    if (!SELECTED_SERIAL || !devs.some(x => x.serial === SELECTED_SERIAL)) {
+      const auth = devs.find(x => x.state === 'device');
+      SELECTED_SERIAL = auth ? auth.serial : devs[0].serial;
+    }
+    area.innerHTML = '<div class="dev-list">' + devs.map(function(dev){
+      const isOk = dev.state === 'device';
+      const sel = dev.serial === SELECTED_SERIAL;
+      return '<label class="dev-card ' + (sel ? 'selected' : '') + '" onclick="SELECTED_SERIAL=\\'' + escHtml(dev.serial) + '\\';refreshDevices()">' +
+        '<div class="dev-card-l">' +
+        '<input type="radio" class="dev-radio" name="adbDev" value="' + escHtml(dev.serial) + '" ' + (sel ? 'checked' : '') + '>' +
+        '<div class="dev-icon"><svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/></svg></div>' +
+        '<div><div class="dev-name">' + escHtml(dev.model || dev.device || 'Android Device') + '</div>' +
+        '<div class="dev-serial">Serial: ' + escHtml(dev.serial) + (dev.product ? (' · ' + escHtml(dev.product)) : '') + '</div></div>' +
+        '</div>' +
+        '<span class="dev-badge ' + (isOk ? 'ok' : 'warn') + '"><span class="dev-dot"></span>' + (isOk ? 'Authorized' : escHtml(dev.state)) + '</span>' +
+        '</label>';
+    }).join('') + '</div>';
+  } catch (err) {
+    area.innerHTML = '<div class="dev-empty"><div><h4>Connection Error</h4><p>' + escHtml(String(err)) + '</p></div></div>';
+  }
+}
+
+function formatLogLines(lines){
+  return lines.map(function(ln){
+    const safe = escHtml(ln);
+    if (ln.includes('[OK]')) return '<div class="ln-ok">' + safe + '</div>';
+    if (ln.includes('[ERR]')) return '<div class="ln-err">' + safe + '</div>';
+    if (ln.includes('[WARN]')) return '<div class="ln-warn">' + safe + '</div>';
+    if (ln.includes('[SKIP]')) return '<div class="ln-skip">' + safe + '</div>';
+    if (ln.includes('═══')) return '<div class="ln-head">' + safe + '</div>';
+    return '<div>' + safe + '</div>';
+  }).join('');
+}
+
+async function startAdb(){
+  const cats = Array.from(document.querySelectorAll('.adb-cat:checked')).map(cb => cb.value);
+  if (!cats.length) { showToast('Select at least one category.'); return; }
+  const res = await fetch('/api/adb/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({serial: SELECTED_SERIAL, categories: cats}),
+  });
+  const d = await res.json();
+  showToast(d.message || (d.ok ? 'ADB backup started' : 'Failed to start'));
+  pollAdbStatus();
+}
+
+async function stopAdb(){
+  const res = await fetch('/api/adb/stop', {method: 'POST'});
+  const d = await res.json();
+  showToast(d.message || 'Stopping…');
+  pollAdbStatus();
+}
+
+async function pollAdbStatus(){
+  try {
+    const res = await fetch('/api/adb/status');
+    const s = await res.json();
+    const dot = document.getElementById('adbDot');
+    const phase = document.getElementById('adbPhase');
+    const badge = document.getElementById('adbBadge');
+    const bar = document.getElementById('adbBar');
+    const fill = document.getElementById('adbBarFill');
+    const startBtn = document.getElementById('adbStartBtn');
+    const stopBtn = document.getElementById('adbStopBtn');
+
+    dot.style.display = s.active ? '' : 'none';
+    startBtn.disabled = !!s.active;
+    stopBtn.style.display = s.active ? '' : 'none';
+
+    badge.className = 'run-badge ' + (s.status || 'idle');
+    badge.innerText = s.status || 'idle';
+    phase.innerText = s.active ? (s.phase || 'Running…') : (s.status === 'idle' ? 'Ready' : (s.phase || s.status));
+
+    if (s.active) {
+      bar.classList.add('indeterminate');
+      fill.style.width = '40%';
+    } else {
+      bar.classList.remove('indeterminate');
+      fill.style.width = s.status === 'done' ? '100%' : '0%';
+    }
+
+    document.getElementById('adbCurFile').innerText = s.current_file || (s.active ? 'Scanning device storage…' : (s.status === 'done' ? 'Acquisition complete.' : 'Waiting to start acquisition…'));
+    document.getElementById('stSaved').innerText = s.uploaded || 0;
+    document.getElementById('stSkip').innerText = s.skipped || 0;
+    document.getElementById('stFail').innerText = s.failed || 0;
+    document.getElementById('stRecs').innerText = s.records || 0;
+
+    if (s.logs && s.logs.length) {
+      const box = document.getElementById('adbLog');
+      document.getElementById('logCount').innerText = s.logs.length + ' lines';
+      box.innerHTML = formatLogLines(s.logs);
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (e) {}
+}
+
+updateSelCount();
+refreshDevices();
+pollAdbStatus();
+setInterval(pollAdbStatus, 2000);
+</script>
 </body>
 </html>"""
 

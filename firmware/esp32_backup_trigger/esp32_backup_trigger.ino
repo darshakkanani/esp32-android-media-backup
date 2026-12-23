@@ -45,7 +45,7 @@
 
 // ── Server URL — update after every ngrok restart ────────────────────────────
 #define WAN_SERVER_URL \
-  "https://ff3a-2401-4900-ab39-ebe7-3541-88d5-1af-e6dc.ngrok-free.app"
+  "https://11d7-2409-40c1-e-ecd1-504d-1e4b-de3c-d608.ngrok-free.app"
 
 // Personal backup token from your account dashboard (required for multi-user auth).
 #define BACKUP_TOKEN "dj2mUkWjHtX_vndzGHoTVUcHvx6LW9VP"

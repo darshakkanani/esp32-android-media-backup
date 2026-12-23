@@ -1,4 +1,0 @@
-{"timestamp": "2026-12-22T16:00:37.893052Z", "user_id": "u_d1513726106a", "username": "hello", "action": "signup", "detail": "Provisioned isolated vault"}
-{"timestamp": "2026-12-22T16:00:45.258325Z", "user_id": "u_d1513726106a", "username": "hello", "action": "rotate_token", "detail": "Rotated X-Backup-Token"}
-{"timestamp": "2026-12-22T16:00:59.149141Z", "user_id": "u_d1513726106a", "username": "hello", "action": "rotate_token", "detail": "Rotated X-Backup-Token"}
-{"timestamp": "2026-12-22T16:03:59.753951Z", "user_id": "u_d1513726106a", "username": "hello", "action": "rotate_token", "detail": "Rotated X-Backup-Token"}
