@@ -1,8 +1,0 @@
-{"timestamp": "2026-12-23T05:38:49.840922Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
-{"timestamp": "2026-12-23T09:05:39.094665Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "login", "detail": "Signed in to vault"}
-{"timestamp": "2026-12-23T09:07:18.460648Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "contacts/contacts_20261223_143718.json (463 records)"}
-{"timestamp": "2026-12-23T09:07:19.723621Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_file", "detail": "contacts/20261223_143719_a8776900_contacts_backup.vcf (46 KB)"}
-{"timestamp": "2026-12-23T09:07:37.212658Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "sms/sms_20261223_143737.json (724 records)"}
-{"timestamp": "2026-12-23T09:07:45.774543Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "call_logs/call_logs_20261223_143745.json (911 records)"}
-{"timestamp": "2026-12-23T09:10:10.959167Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "device_info/device_info_20261223_144010.json (1 records)"}
-{"timestamp": "2026-12-23T09:10:13.538586Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "alarms_clock/alarms_clock_20261223_144013.json (1 records)"}

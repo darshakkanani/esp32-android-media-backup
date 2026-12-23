@@ -1,2 +1,0 @@
-timestamp,original_name,saved_name,category,size_bytes,orig_size,sha256,client_mtime,orig_path
-20261223_143719,contacts_backup.vcf,20261223_143719_a8776900_contacts_backup.vcf,contacts,47350,47350,61ab4f0ef73b5c48f1d0e4b96158ea351e0802254b7bd68f1427235c8becc626,1798016838,/data/data/com.termux/files/home/contacts_backup.vcf
