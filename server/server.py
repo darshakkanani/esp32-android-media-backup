@@ -79,6 +79,7 @@ from flask import (
     render_template_string, abort
 )
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
@@ -98,7 +99,7 @@ UPLOAD_TOKEN  = os.environ.get("UPLOAD_TOKEN", "")
 BACKUP_DIR    = Path(os.environ.get("BACKUP_DIR", str(_PROJECT_ROOT / "backups")))
 PAYLOAD_DIR   = _PROJECT_ROOT / "client"
 APK_DIR       = _PROJECT_ROOT / "client" / "apk"
-PORT          = 8019
+PORT          = int(os.environ.get("PORT", "8019"))
 MAX_FILE_MB   = 500
 
 # ── Category directories ───────────────────────────────────────────────────────
@@ -186,9 +187,11 @@ log = logging.getLogger("server")
 # ── Flask app ──────────────────────────────────────────────────────────────────
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.config["MAX_CONTENT_LENGTH"] = (MAX_FILE_MB + 10) * 1024 * 1024
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "0").lower() in ("1", "true", "yes")
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
 
 _SECRET_FILE = _BASE_DIR / ".secret_key"

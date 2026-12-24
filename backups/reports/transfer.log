@@ -12337,3 +12337,130 @@ OSError: [Errno 55] No buffer space available
 2026-12-24 09:25:18  INFO     127.0.0.1 - - [24/Dec/2026 09:25:18] "GET /api/status HTTP/1.1" 200 -
 2026-12-24 09:25:20  INFO     127.0.0.1 - - [24/Dec/2026 09:25:20] "GET /api/status HTTP/1.1" 200 -
 2026-12-24 09:25:23  INFO     127.0.0.1 - - [24/Dec/2026 09:25:23] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:25  INFO     127.0.0.1 - - [24/Dec/2026 09:25:25] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:28  INFO     127.0.0.1 - - [24/Dec/2026 09:25:28] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:30  INFO     127.0.0.1 - - [24/Dec/2026 09:25:30] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:33  INFO     127.0.0.1 - - [24/Dec/2026 09:25:33] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:35  INFO     127.0.0.1 - - [24/Dec/2026 09:25:35] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:38  INFO     127.0.0.1 - - [24/Dec/2026 09:25:38] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:40  INFO     127.0.0.1 - - [24/Dec/2026 09:25:40] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:43  INFO     127.0.0.1 - - [24/Dec/2026 09:25:43] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:45  INFO     127.0.0.1 - - [24/Dec/2026 09:25:45] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:48  INFO     127.0.0.1 - - [24/Dec/2026 09:25:48] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:50  INFO     127.0.0.1 - - [24/Dec/2026 09:25:50] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:53  INFO     127.0.0.1 - - [24/Dec/2026 09:25:53] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:55  INFO     127.0.0.1 - - [24/Dec/2026 09:25:55] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:25:58  INFO     127.0.0.1 - - [24/Dec/2026 09:25:58] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:00  INFO     127.0.0.1 - - [24/Dec/2026 09:26:00] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:03  INFO     127.0.0.1 - - [24/Dec/2026 09:26:03] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:05  INFO     127.0.0.1 - - [24/Dec/2026 09:26:05] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:08  INFO     127.0.0.1 - - [24/Dec/2026 09:26:08] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:10  INFO     127.0.0.1 - - [24/Dec/2026 09:26:10] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:13  INFO     127.0.0.1 - - [24/Dec/2026 09:26:13] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:15  INFO     127.0.0.1 - - [24/Dec/2026 09:26:15] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:18  INFO     127.0.0.1 - - [24/Dec/2026 09:26:18] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:20  INFO     127.0.0.1 - - [24/Dec/2026 09:26:20] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:23  INFO     127.0.0.1 - - [24/Dec/2026 09:26:23] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:25  INFO     127.0.0.1 - - [24/Dec/2026 09:26:25] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:28  INFO     127.0.0.1 - - [24/Dec/2026 09:26:28] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:30  INFO     127.0.0.1 - - [24/Dec/2026 09:26:30] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:33  INFO     127.0.0.1 - - [24/Dec/2026 09:26:33] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:35  INFO     127.0.0.1 - - [24/Dec/2026 09:26:35] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:38  INFO     127.0.0.1 - - [24/Dec/2026 09:26:38] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:40  INFO     127.0.0.1 - - [24/Dec/2026 09:26:40] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:43  INFO     127.0.0.1 - - [24/Dec/2026 09:26:43] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:45  INFO     127.0.0.1 - - [24/Dec/2026 09:26:45] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:48  INFO     127.0.0.1 - - [24/Dec/2026 09:26:48] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:26:50  INFO     127.0.0.1 - - [24/Dec/2026 09:26:50] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:27:06  INFO     127.0.0.1 - - [24/Dec/2026 09:27:06] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:28:06  INFO     127.0.0.1 - - [24/Dec/2026 09:28:06] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:29:06  INFO     127.0.0.1 - - [24/Dec/2026 09:29:06] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:30:06  INFO     127.0.0.1 - - [24/Dec/2026 09:30:06] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:30:48  INFO     127.0.0.1 - - [24/Dec/2026 09:30:48] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:30:50  INFO     127.0.0.1 - - [24/Dec/2026 09:30:50] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:30:52  INFO     127.0.0.1 - - [24/Dec/2026 09:30:52] "GET /adb HTTP/1.1" 200 -
+2026-12-24 09:30:52  INFO     127.0.0.1 - - [24/Dec/2026 09:30:52] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:30:52  INFO     127.0.0.1 - - [24/Dec/2026 09:30:52] "GET /api/adb/devices HTTP/1.1" 200 -
+2026-12-24 09:30:54  INFO     127.0.0.1 - - [24/Dec/2026 09:30:54] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:30:56  INFO     127.0.0.1 - - [24/Dec/2026 09:30:56] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:30:58  INFO     127.0.0.1 - - [24/Dec/2026 09:30:58] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:00  INFO     127.0.0.1 - - [24/Dec/2026 09:31:00] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:02  INFO     127.0.0.1 - - [24/Dec/2026 09:31:02] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:02  INFO     127.0.0.1 - - [24/Dec/2026 09:31:02] "POST /api/adb/start HTTP/1.1" 200 -
+2026-12-24 09:31:02  INFO     127.0.0.1 - - [24/Dec/2026 09:31:02] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:04  INFO     127.0.0.1 - - [24/Dec/2026 09:31:04] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:06  INFO     127.0.0.1 - - [24/Dec/2026 09:31:06] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:08  INFO     127.0.0.1 - - [24/Dec/2026 09:31:08] "GET /api/adb/status HTTP/1.1" 200 -
+2026-12-24 09:31:09  INFO     127.0.0.1 - - [24/Dec/2026 09:31:09] "GET / HTTP/1.1" 200 -
+2026-12-24 09:31:09  INFO     127.0.0.1 - - [24/Dec/2026 09:31:09] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:31:12  INFO     127.0.0.1 - - [24/Dec/2026 09:31:12] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:31:14  INFO     127.0.0.1 - - [24/Dec/2026 09:31:14] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 09:31:14  INFO     127.0.0.1 - - [24/Dec/2026 09:31:14] "GET /viewer?category=activity_logs HTTP/1.1" 200 -
+2026-12-24 09:31:23  INFO     127.0.0.1 - - [24/Dec/2026 09:31:23] "GET /api/preview/activity_logs/activity_logs_20261224_093107.json HTTP/1.1" 200 -
+2026-12-24 09:35:00  INFO     [logger] EVENT signup             Provisioned isolated vault
+2026-12-24 09:35:00  INFO     New user registered: logger (u_be144e53e2d4)
+2026-12-24 09:35:00  INFO     [logger] EVENT upload_file        documents/20261224_093500_bef4c3e2_doc.txt (0 KB)
+2026-12-24 09:35:00  INFO     [logger] FILE  doc.txt          → documents/                 (0 KB)
+2026-12-24 09:35:00  INFO     [logger] EVENT upload_json        sms/sms_20261224_093500.json (1 records)
+2026-12-24 09:35:00  INFO     [logger] JSON  sms              → sms/                       (1 records)
+2026-12-24 09:35:21  INFO     [logger] EVENT signup             Provisioned isolated vault
+2026-12-24 09:35:21  INFO     New user registered: logger (u_b46c34d9f849)
+2026-12-24 09:35:21  INFO     [logger] EVENT upload_file        documents/20261224_093521_d85e5f4d_doc.txt (0 KB)
+2026-12-24 09:35:21  INFO     [logger] FILE  doc.txt          → documents/                 (0 KB)
+2026-12-24 09:35:21  INFO     [logger] EVENT upload_json        sms/sms_20261224_093521.json (1 records)
+2026-12-24 09:35:21  INFO     [logger] JSON  sms              → sms/                       (1 records)
+2026-12-24 09:35:21  INFO     [logger] EVENT delete_all         Purged all user vault data
+2026-12-24 09:35:21  INFO     [logger] Deleted all backed-up data.
+2026-12-24 10:44:48  INFO     127.0.0.1 - - [24/Dec/2026 10:44:48] "GET / HTTP/1.1" 200 -
+2026-12-24 10:44:48  INFO     127.0.0.1 - - [24/Dec/2026 10:44:48] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:44:50  INFO     127.0.0.1 - - [24/Dec/2026 10:44:50] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:44:52  INFO     [darshakkanani] Deleted all backed-up data.
+2026-12-24 10:44:52  INFO     127.0.0.1 - - [24/Dec/2026 10:44:52] "[32mPOST /account/delete-all HTTP/1.1[0m" 302 -
+2026-12-24 10:44:52  INFO     127.0.0.1 - - [24/Dec/2026 10:44:52] "GET /?deleted=1 HTTP/1.1" 200 -
+2026-12-24 10:44:52  INFO     127.0.0.1 - - [24/Dec/2026 10:44:52] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:44:55  INFO     127.0.0.1 - - [24/Dec/2026 10:44:55] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:44:58  INFO     127.0.0.1 - - [24/Dec/2026 10:44:58] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:00  INFO     127.0.0.1 - - [24/Dec/2026 10:45:00] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:03  INFO     127.0.0.1 - - [24/Dec/2026 10:45:03] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:05  INFO     127.0.0.1 - - [24/Dec/2026 10:45:05] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:08  INFO     127.0.0.1 - - [24/Dec/2026 10:45:08] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:10  INFO     127.0.0.1 - - [24/Dec/2026 10:45:10] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:13  INFO     127.0.0.1 - - [24/Dec/2026 10:45:13] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:15  INFO     127.0.0.1 - - [24/Dec/2026 10:45:15] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:18  INFO     127.0.0.1 - - [24/Dec/2026 10:45:18] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:20  INFO     127.0.0.1 - - [24/Dec/2026 10:45:20] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:23  INFO     127.0.0.1 - - [24/Dec/2026 10:45:23] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:25  INFO     127.0.0.1 - - [24/Dec/2026 10:45:25] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:28  INFO     127.0.0.1 - - [24/Dec/2026 10:45:28] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:30  INFO     127.0.0.1 - - [24/Dec/2026 10:45:30] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:33  INFO     127.0.0.1 - - [24/Dec/2026 10:45:33] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:35  INFO     127.0.0.1 - - [24/Dec/2026 10:45:35] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:38  INFO     127.0.0.1 - - [24/Dec/2026 10:45:38] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:40  INFO     127.0.0.1 - - [24/Dec/2026 10:45:40] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:43  INFO     127.0.0.1 - - [24/Dec/2026 10:45:43] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:45  INFO     127.0.0.1 - - [24/Dec/2026 10:45:45] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:48  INFO     127.0.0.1 - - [24/Dec/2026 10:45:48] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:50  INFO     127.0.0.1 - - [24/Dec/2026 10:45:50] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:53  INFO     127.0.0.1 - - [24/Dec/2026 10:45:53] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:45:55  INFO     127.0.0.1 - - [24/Dec/2026 10:45:55] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:46:04  INFO     127.0.0.1 - - [24/Dec/2026 10:46:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:47:04  INFO     127.0.0.1 - - [24/Dec/2026 10:47:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:48:04  INFO     127.0.0.1 - - [24/Dec/2026 10:48:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:49:04  INFO     127.0.0.1 - - [24/Dec/2026 10:49:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:50:04  INFO     127.0.0.1 - - [24/Dec/2026 10:50:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:51:04  INFO     127.0.0.1 - - [24/Dec/2026 10:51:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:52:04  INFO     127.0.0.1 - - [24/Dec/2026 10:52:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:53:04  INFO     127.0.0.1 - - [24/Dec/2026 10:53:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:54:04  INFO     127.0.0.1 - - [24/Dec/2026 10:54:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:55:04  INFO     127.0.0.1 - - [24/Dec/2026 10:55:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:56:04  INFO     127.0.0.1 - - [24/Dec/2026 10:56:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:57:04  INFO     127.0.0.1 - - [24/Dec/2026 10:57:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:58:04  INFO     127.0.0.1 - - [24/Dec/2026 10:58:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 10:59:04  INFO     127.0.0.1 - - [24/Dec/2026 10:59:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:00:04  INFO     127.0.0.1 - - [24/Dec/2026 11:00:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:01:04  INFO     127.0.0.1 - - [24/Dec/2026 11:01:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:02:04  INFO     127.0.0.1 - - [24/Dec/2026 11:02:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:03:04  INFO     127.0.0.1 - - [24/Dec/2026 11:03:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:04:04  INFO     127.0.0.1 - - [24/Dec/2026 11:04:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:05:04  INFO     127.0.0.1 - - [24/Dec/2026 11:05:04] "GET /api/status HTTP/1.1" 200 -
+2026-12-24 11:06:04  INFO     127.0.0.1 - - [24/Dec/2026 11:06:04] "GET /api/status HTTP/1.1" 200 -

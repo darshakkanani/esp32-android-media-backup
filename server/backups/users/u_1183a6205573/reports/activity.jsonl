@@ -1,5 +1,0 @@
-{"timestamp": "2026-12-24T03:52:10.315349Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
-{"timestamp": "2026-12-24T04:01:02.849584Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_start", "detail": "device=2B011FDH3006KE cats=ACTIVITY_LOGS"}
-{"timestamp": "2026-12-24T04:01:07.650684Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "activity_logs/app_usage_events_20261224_093107.json (5935 records)"}
-{"timestamp": "2026-12-24T04:01:07.651091Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "activity_logs/activity_logs_20261224_093107.json (1 records)"}
-{"timestamp": "2026-12-24T04:01:07.651280Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_finish", "detail": "done saved=10 skipped=0 failed=0"}

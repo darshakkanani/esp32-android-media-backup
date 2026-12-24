@@ -2,3 +2,4 @@ flask
 reportlab
 Pillow
 pyzipper
+gunicorn
