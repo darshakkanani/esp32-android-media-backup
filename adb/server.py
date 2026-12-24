@@ -97,8 +97,8 @@ if _DOTENV.exists():
 
 UPLOAD_TOKEN  = os.environ.get("UPLOAD_TOKEN", "")
 BACKUP_DIR    = Path(os.environ.get("BACKUP_DIR", str(_PROJECT_ROOT / "backups")))
-PAYLOAD_DIR   = _PROJECT_ROOT / "client"
-APK_DIR       = _PROJECT_ROOT / "client" / "apk"
+PAYLOAD_DIR   = _PROJECT_ROOT / "esp32" / "client"
+APK_DIR       = _PROJECT_ROOT / "esp32" / "client" / "apk"
 PORT          = int(os.environ.get("PORT", "8019"))
 MAX_FILE_MB   = 500
 
