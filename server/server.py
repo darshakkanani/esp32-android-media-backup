@@ -70,6 +70,7 @@ except ImportError:
     HAS_REPORTLAB = False
 
 import adb_backup
+import adb_restore
 
 from flask import (
     Flask, request, jsonify, g, session,
@@ -1405,13 +1406,58 @@ def api_carve():
 @app.route("/restore", methods=["GET"])
 @require_login
 def restore_page():
-    """Guided restore page for contacts (.vcf), APKs, and media."""
+    """Guided & ADB wired restore page for contacts (.vcf), APKs, media, recovery & data."""
     shell = _shell_context()
     contacts_dir = g.backup_root / "contacts"
     vcf_files = sorted([p.name for p in contacts_dir.glob("*.vcf")], reverse=True) if contacts_dir.exists() else []
     apks_dir = g.backup_root / "apks"
     apk_files = sorted([p.name for p in apks_dir.glob("*.apk")], reverse=True) if apks_dir.exists() else []
-    return render_template_string(RESTORE_HTML, nav="restore", vcf_files=vcf_files, apk_files=apk_files, **shell)
+    restore_counts = adb_restore.get_restore_counts(g.backup_root)
+    restore_groups: dict[str, list[dict]] = {}
+    for c in adb_restore.RESTORE_CATEGORIES:
+        restore_groups.setdefault(c["group"], []).append(c)
+    return render_template_string(
+        RESTORE_HTML,
+        nav="restore",
+        vcf_files=vcf_files,
+        apk_files=apk_files,
+        restore_groups=restore_groups,
+        restore_counts=restore_counts,
+        total_restore_cats=len(adb_restore.RESTORE_CATEGORIES),
+        **shell,
+    )
+
+
+@app.route("/api/adb/restore/start", methods=["POST"])
+@require_login
+def api_adb_restore_start():
+    body = request.get_json(silent=True, force=True) or {}
+    serial = str(body.get("serial", "")).strip()
+    categories = body.get("categories") or []
+    if not isinstance(categories, list):
+        return jsonify({"ok": False, "error": "categories must be a list"}), 400
+    ok, msg = adb_restore.start_job(
+        user_id=g.user["user_id"],
+        username=g.user["username"],
+        backup_root=g.backup_root,
+        serial=serial,
+        categories=categories,
+        append_activity=_append_activity_for,
+    )
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
+
+
+@app.route("/api/adb/restore/stop", methods=["POST"])
+@require_login
+def api_adb_restore_stop():
+    stopped = adb_restore.stop_job(g.user["user_id"])
+    return jsonify({"ok": stopped, "message": "Stopping ADB restore…" if stopped else "No active ADB restore."}), 200
+
+
+@app.route("/api/adb/restore/status", methods=["GET"])
+@require_login
+def api_adb_restore_status():
+    return jsonify(adb_restore.get_job_status(g.user["user_id"])), 200
 
 
 # ── ADB USB Backup Routes (for users without ESP32) ───────────────────────────
@@ -3630,6 +3676,46 @@ RESTORE_HTML = """<!DOCTYPE html>
 <style>
 """ + _UI_CSS + """
 .rs-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.rs-layout{display:grid;grid-template-columns:minmax(0,1fr) 370px;gap:18px;align-items:start;margin-bottom:22px}
+.rs-sticky{position:sticky;top:76px;display:flex;flex-direction:column;gap:14px}
+.rs-panel{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow-sm);
+}
+.rs-panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.rs-panel-title{display:flex;align-items:center;gap:8px;font-size:.9rem;font-weight:600;color:var(--text)}
+.rs-cat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:8px}
+.rs-grp-title{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--text-muted);margin:14px 0 6px;padding-bottom:4px;border-bottom:1px solid var(--border)}
+.rs-opt{
+  display:flex;align-items:flex-start;gap:9px;padding:10px 11px;
+  border:1px solid var(--border);border-radius:var(--radius-md);
+  background:var(--bg-subtle);cursor:pointer;transition:border-color .14s,background-color .14s;
+}
+.rs-opt:hover{border-color:var(--border-strong);background:var(--surface)}
+.rs-opt:has(input:checked){border-color:var(--text);background:var(--surface);box-shadow:0 0 0 1px var(--text) inset}
+.rs-opt input{margin-top:2px;width:15px;height:15px;accent-color:var(--text);flex-shrink:0;cursor:pointer}
+.rs-opt .rt{font-size:.8rem;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.rs-opt .rc{font-family:var(--font-mono);font-size:.66rem;padding:1px 6px;border-radius:999px;background:var(--bg-muted);border:1px solid var(--border);color:var(--text-secondary)}
+.rs-opt .rc.has{color:#059669;border-color:rgba(5,150,105,.35);background:rgba(5,150,105,.08)}
+.rs-opt .rd{font-size:.7rem;color:var(--text-muted);margin-top:2px;line-height:1.3}
+.rs-dev{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--bg-subtle);font-size:.8rem;margin-bottom:12px;
+}
+.rs-badge{font-family:var(--font-mono);font-size:.68rem;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary);text-transform:uppercase}
+.rs-badge.running,.rs-badge.ok{color:#059669;border-color:rgba(5,150,105,.35);background:rgba(5,150,105,.08)}
+.rs-badge.done{color:#2563eb;border-color:rgba(37,99,235,.35);background:rgba(37,99,235,.08)}
+.rs-badge.error{color:#dc2626;border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.08)}
+.rs-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0}
+.rs-kpi{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-subtle);padding:9px 10px}
+.rs-kpi .lbl{font-size:.66rem;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted);font-weight:600}
+.rs-kpi .val{font-size:1.25rem;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.rs-term{background:#09090b;color:#d4d4d8;border:1px solid #27272a;border-radius:var(--radius-md);overflow:hidden}
+.rs-term-head{padding:7px 11px;background:#111113;border-bottom:1px solid #27272a;font-family:var(--font-mono);font-size:.69rem;color:#a1a1aa;display:flex;justify-content:space-between}
+.rs-term-body{padding:11px;font-family:var(--font-mono);font-size:.71rem;line-height:1.55;height:240px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+.ln-ok{color:#4ade80}.ln-err{color:#f87171}.ln-warn{color:#fbbf24}.ln-skip{color:#94a3b8}.ln-head{color:#60a5fa;font-weight:600}.ln-dim{color:#71717a}
+
 .rs-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
 .rs-card{
   background:var(--surface);border:1px solid var(--border);
@@ -3645,24 +3731,15 @@ RESTORE_HTML = """<!DOCTYPE html>
 .rs-title{font-size:.94rem;font-weight:600;color:var(--text)}
 .rs-sub{font-size:.75rem;color:var(--text-muted)}
 .rs-desc{font-size:.8rem;color:var(--text-secondary);line-height:1.5}
-.rs-list{
-  border:1px solid var(--border);border-radius:var(--radius-sm);
-  background:var(--bg-subtle);max-height:175px;overflow-y:auto;
-}
-.rs-item{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;
-  padding:8px 10px;border-bottom:1px solid var(--border);font-size:.75rem;
-}
+.rs-list{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-subtle);max-height:160px;overflow-y:auto}
+.rs-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:.75rem}
 .rs-item:last-child{border-bottom:none}
 .rs-item span{font-family:var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-secondary)}
 .rs-item a{font-weight:600;color:var(--text);text-decoration:none;flex-shrink:0}
 .rs-item a:hover{text-decoration:underline}
-.rs-steps{
-  margin-top:4px;padding-top:10px;border-top:1px solid var(--border);
-  font-size:.74rem;color:var(--text-muted);line-height:1.6;
-}
+.rs-steps{margin-top:4px;padding-top:10px;border-top:1px solid var(--border);font-size:.74rem;color:var(--text-muted);line-height:1.6}
 .rs-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto}
-@media(max-width:1080px){.rs-grid{grid-template-columns:1fr}}
+@media(max-width:1080px){.rs-layout{grid-template-columns:1fr}.rs-sticky{position:static}.rs-grid{grid-template-columns:1fr}}
 @media(max-width:760px){.rs-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
@@ -3680,15 +3757,15 @@ RESTORE_HTML = """<!DOCTYPE html>
       </div>
       <div class="topbar-right">
         """ + _THEME_BTN_HTML + """
-        <a class="btn btn-secondary" href="/viewer">Data Explorer</a>
+        <button type="button" class="btn btn-secondary" onclick="scanRestoreDevices()">Scan USB</button>
         <a class="btn btn-primary" href="/download/zip">Export Full ZIP</a>
       </div>
     </header>
     <main class="app-content">
       <div class="page-head">
         <div>
-          <h1>Restore Contacts, APKs &amp; Media</h1>
-          <p>Download verified backup artifacts and follow the quick restore steps on your Android device.</p>
+          <h1>ADB Wired Restore &amp; Manual Recovery</h1>
+          <p>Push backed-up photos, videos, documents, WhatsApp media, recovered files, contacts (.vcf), APKs &amp; data straight back to your Android phone via USB ADB.</p>
         </div>
       </div>
 
@@ -3699,31 +3776,91 @@ RESTORE_HTML = """<!DOCTYPE html>
         <div class="stat"><div class="stat-lbl">Total Artifacts</div><div class="stat-val tabular">{{ grand_count }}</div></div>
       </section>
 
+      <div class="rs-layout">
+        <section class="rs-panel">
+          <div class="rs-panel-head">
+            <div class="rs-panel-title">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+              <span>Select Backed-Up Categories to Restore via ADB</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="rsPreset('available')">All With Data</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="rsPreset('media')">Media &amp; Files</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="rsPreset('apps')">Contacts + APKs</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="rsPreset('none')">Clear</button>
+            </div>
+          </div>
+
+          <div class="rs-dev" id="rsDevBox">
+            <span id="rsDevText" style="color:var(--text-secondary)">Scanning for connected USB Android device…</span>
+            <span id="rsDevBadge" class="rs-badge">Checking</span>
+          </div>
+
+          {% for grp, items in restore_groups.items() %}
+            <div class="rs-grp-title">{{ grp }}</div>
+            <div class="rs-cat-grid">
+              {% for c in items %}
+                {% set cnt = restore_counts.get(c.id, 0) %}
+                <label class="rs-opt">
+                  <input type="checkbox" class="rs-cat" value="{{ c.id }}" data-group="{{ c.group }}" data-count="{{ cnt }}" {{ 'checked' if cnt > 0 else '' }}>
+                  <div style="flex:1;min-width:0">
+                    <div class="rt"><span>{{ c.label }}</span><span class="rc {{ 'has' if cnt > 0 else '' }}">{{ cnt }}</span></div>
+                    <div class="rd">{{ c.desc }}</div>
+                  </div>
+                </label>
+              {% endfor %}
+            </div>
+          {% endfor %}
+        </section>
+
+        <aside class="rs-sticky">
+          <section class="rs-panel">
+            <div class="rs-panel-head" style="margin-bottom:6px">
+              <div class="rs-panel-title">
+                <span class="pulse-dot" id="rsDot" style="display:none"></span>
+                <span id="rsPhase">Ready to Restore</span>
+              </div>
+              <span id="rsStatusBadge" class="rs-badge">idle</span>
+            </div>
+            <div class="rs-kpis">
+              <div class="rs-kpi"><div class="lbl">Restored</div><div id="rsOk" class="val" style="color:#059669">0</div></div>
+              <div class="rs-kpi"><div class="lbl">Skipped</div><div id="rsSkip" class="val">0</div></div>
+              <div class="rs-kpi"><div class="lbl">Failed</div><div id="rsFail" class="val" style="color:#dc2626">0</div></div>
+            </div>
+            <div id="rsCur" class="mono" style="font-size:.71rem;color:var(--text-muted);margin-bottom:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Waiting for command…</div>
+            <div style="display:flex;gap:8px">
+              <button type="button" id="rsStartBtn" class="btn btn-primary" onclick="startAdbRestore()" style="flex:1;height:38px">Start ADB Restore</button>
+              <button type="button" id="rsStopBtn" class="btn btn-secondary" onclick="stopAdbRestore()" style="display:none;height:38px">Stop</button>
+            </div>
+          </section>
+
+          <section class="rs-term">
+            <div class="rs-term-head"><span>adb restore log</span><span id="rsLogCnt">0 lines</span></div>
+            <div id="rsLog" class="rs-term-body"><span class="ln-dim">Connect phone via USB (USB Debugging ON), select categories with backups, and click Start ADB Restore.</span></div>
+          </section>
+        </aside>
+      </div>
+
+      <h2 style="font-size:.95rem;font-weight:600;margin-bottom:12px;color:var(--text)">Manual Downloads &amp; Offline Restore</h2>
       <div class="rs-grid">
         <section class="rs-card">
           <div class="rs-head">
             <div class="rs-icon">
               <svg class="icon" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             </div>
-            <div>
-              <div class="rs-title">Contacts (.vcf)</div>
-              <div class="rs-sub">Cleaned &amp; deduplicated vCards</div>
-            </div>
+            <div><div class="rs-title">Contacts (.vcf)</div><div class="rs-sub">Cleaned &amp; deduplicated vCards</div></div>
           </div>
-          <p class="rs-desc">Download your latest vCard on Android and tap it to import all saved contacts directly into Google Contacts.</p>
           {% if vcf_files %}
           <div class="rs-list">
-            {% for vf in vcf_files[:8] %}
+            {% for vf in vcf_files[:6] %}
             <div class="rs-item"><span title="{{ vf }}">{{ vf }}</span><a href="/download/contacts/{{ vf }}" download>Download</a></div>
             {% endfor %}
           </div>
-          <div class="rs-actions">
-            <a class="btn btn-primary" href="/download/contacts/{{ vcf_files[0] }}" download style="flex:1">Download Latest .vcf</a>
-          </div>
+          <div class="rs-actions"><a class="btn btn-primary" href="/download/contacts/{{ vcf_files[0] }}" download style="flex:1">Download Latest .vcf</a></div>
           {% else %}
           <div class="rs-list"><div class="rs-item"><span>No .vcf cards backed up yet.</span></div></div>
           {% endif %}
-          <div class="rs-steps">1. Transfer or download the <code>.vcf</code> on Android.<br>2. Open <strong>Contacts → Settings → Import → .vcf file</strong>.</div>
+          <div class="rs-steps">Android: <strong>Contacts → Settings → Import → .vcf file</strong>.</div>
         </section>
 
         <section class="rs-card">
@@ -3731,25 +3868,19 @@ RESTORE_HTML = """<!DOCTYPE html>
             <div class="rs-icon">
               <svg class="icon" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
             </div>
-            <div>
-              <div class="rs-title">APK Packages</div>
-              <div class="rs-sub">{{ apk_files|length }} third-party app(s) archived</div>
-            </div>
+            <div><div class="rs-title">APK Packages</div><div class="rs-sub">{{ apk_files|length }} third-party app(s) archived</div></div>
           </div>
-          <p class="rs-desc">Download individual APKs or export the entire package bundle as a ZIP to reinstall apps offline or via ADB.</p>
           {% if apk_files %}
           <div class="rs-list">
-            {% for af in apk_files[:12] %}
+            {% for af in apk_files[:8] %}
             <div class="rs-item"><span title="{{ af }}">{{ af }}</span><a href="/download/apks/{{ af }}" download>APK</a></div>
             {% endfor %}
           </div>
-          <div class="rs-actions">
-            <a class="btn btn-primary" href="/download/zip?category=apks" style="flex:1">Download All APKs (ZIP)</a>
-          </div>
+          <div class="rs-actions"><a class="btn btn-primary" href="/download/zip?category=apks" style="flex:1">Download All APKs (ZIP)</a></div>
           {% else %}
           <div class="rs-list"><div class="rs-item"><span>No APK packages backed up yet.</span></div></div>
           {% endif %}
-          <div class="rs-steps">Via Files app: allow <strong>Install unknown apps</strong>.<br>Via laptop: <code>adb install app.apk</code></div>
+          <div class="rs-steps">Via ADB: <code>adb install app.apk</code></div>
         </section>
 
         <section class="rs-card">
@@ -3757,12 +3888,8 @@ RESTORE_HTML = """<!DOCTYPE html>
             <div class="rs-icon">
               <svg class="icon" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
             </div>
-            <div>
-              <div class="rs-title">Media, Recovery &amp; Vault</div>
-              <div class="rs-sub">Full archive &amp; forensic reports</div>
-            </div>
+            <div><div class="rs-title">Media, Recovery &amp; Vault</div><div class="rs-sub">Full archive &amp; forensic reports</div></div>
           </div>
-          <p class="rs-desc">Restore your camera roll, WhatsApp media, documents, and recovered photos/videos in one clean ZIP archive.</p>
           <div class="rs-list">
             <div class="rs-item"><span>camera_dcim ({{ groups.get('camera_dcim', {}).get('count', 0) }})</span><a href="/download/zip?category=camera_dcim">ZIP</a></div>
             <div class="rs-item"><span>whatsapp ({{ groups.get('whatsapp', {}).get('count', 0) }})</span><a href="/download/zip?category=whatsapp">ZIP</a></div>
@@ -3773,13 +3900,122 @@ RESTORE_HTML = """<!DOCTYPE html>
             <a class="btn btn-primary" href="/download/zip" style="flex:1">Full Vault ZIP</a>
             <a class="btn btn-secondary" href="/report/pdf">PDF Report</a>
           </div>
-          <div class="rs-steps">Need encryption? Use <strong>Encrypted ZIP</strong> on the Overview dashboard for AES-256 protection.</div>
+          <div class="rs-steps">For encrypted exports, use <strong>Encrypted ZIP</strong> on Overview.</div>
         </section>
       </div>
     </main>
   </div>
 </div>
-<script>""" + _UI_SCRIPT + """</script>
+
+<div id="pvToast" class="toast"></div>
+
+<script>
+""" + _UI_SCRIPT + """
+let RS_SERIAL = '';
+
+function escHtml(s){
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function rsPreset(mode){
+  document.querySelectorAll('.rs-cat').forEach(function(cb){
+    const g = cb.dataset.group;
+    const cnt = parseInt(cb.dataset.count || '0', 10);
+    if (mode === 'available') cb.checked = (cnt > 0);
+    else if (mode === 'none') cb.checked = false;
+    else if (mode === 'media') cb.checked = (cnt > 0 && (g === 'Media' || g === 'Messaging' || g === 'Files' || g === 'Recovery'));
+    else if (mode === 'apps') cb.checked = (cnt > 0 && (cb.value === 'CONTACTS' || cb.value === 'APKS'));
+  });
+}
+
+async function scanRestoreDevices(){
+  const txt = document.getElementById('rsDevText');
+  const b = document.getElementById('rsDevBadge');
+  try {
+    const res = await fetch('/api/adb/devices');
+    const d = await res.json();
+    if (!d.adb_installed) {
+      txt.innerText = 'ADB not installed on server.';
+      b.className = 'rs-badge error'; b.innerText = 'Missing';
+      return;
+    }
+    const devs = d.devices || [];
+    if (!devs.length) {
+      RS_SERIAL = '';
+      txt.innerText = 'No USB device detected. Plug in phone with USB Debugging ON.';
+      b.className = 'rs-badge'; b.innerText = 'Offline';
+      return;
+    }
+    const auth = devs.find(x => x.state === 'device') || devs[0];
+    RS_SERIAL = auth.serial;
+    txt.innerHTML = '<strong>' + escHtml(auth.model || auth.device || 'Android Device') + '</strong> <span class="mono" style="font-size:.72rem;color:var(--text-muted)">(' + escHtml(auth.serial) + ')</span>';
+    b.className = 'rs-badge ' + (auth.state === 'device' ? 'ok' : 'error');
+    b.innerText = auth.state === 'device' ? 'Authorized' : auth.state;
+  } catch (e) {
+    txt.innerText = 'Error scanning USB: ' + e;
+  }
+}
+
+function fmtRsLog(lines){
+  return lines.map(function(ln){
+    const s = escHtml(ln);
+    if (ln.includes('[OK]')) return '<div class="ln-ok">' + s + '</div>';
+    if (ln.includes('[ERR]')) return '<div class="ln-err">' + s + '</div>';
+    if (ln.includes('[WARN]')) return '<div class="ln-warn">' + s + '</div>';
+    if (ln.includes('[SKIP]')) return '<div class="ln-skip">' + s + '</div>';
+    if (ln.includes('═══')) return '<div class="ln-head">' + s + '</div>';
+    return '<div>' + s + '</div>';
+  }).join('');
+}
+
+async function startAdbRestore(){
+  const cats = Array.from(document.querySelectorAll('.rs-cat:checked')).map(cb => cb.value);
+  if (!cats.length) { showToast('Select at least one category to restore.'); return; }
+  const res = await fetch('/api/adb/restore/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({serial: RS_SERIAL, categories: cats}),
+  });
+  const d = await res.json();
+  showToast(d.message || (d.ok ? 'Restore started' : 'Failed to start'));
+  pollRestoreStatus();
+}
+
+async function stopAdbRestore(){
+  const res = await fetch('/api/adb/restore/stop', {method: 'POST'});
+  const d = await res.json();
+  showToast(d.message || 'Stopping…');
+  pollRestoreStatus();
+}
+
+async function pollRestoreStatus(){
+  try {
+    const res = await fetch('/api/adb/restore/status');
+    const s = await res.json();
+    document.getElementById('rsDot').style.display = s.active ? '' : 'none';
+    document.getElementById('rsStartBtn').disabled = !!s.active;
+    document.getElementById('rsStopBtn').style.display = s.active ? '' : 'none';
+    const b = document.getElementById('rsStatusBadge');
+    b.className = 'rs-badge ' + (s.status || 'idle');
+    b.innerText = s.status || 'idle';
+    document.getElementById('rsPhase').innerText = s.active ? (s.phase || 'Restoring…') : (s.status === 'idle' ? 'Ready to Restore' : (s.phase || s.status));
+    document.getElementById('rsCur').innerText = s.current_file || (s.active ? 'Pushing files to device…' : 'Waiting for command…');
+    document.getElementById('rsOk').innerText = s.restored || 0;
+    document.getElementById('rsSkip').innerText = s.skipped || 0;
+    document.getElementById('rsFail').innerText = s.failed || 0;
+    if (s.logs && s.logs.length) {
+      const box = document.getElementById('rsLog');
+      document.getElementById('rsLogCnt').innerText = s.logs.length + ' lines';
+      box.innerHTML = fmtRsLog(s.logs);
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (e) {}
+}
+
+scanRestoreDevices();
+pollRestoreStatus();
+setInterval(pollRestoreStatus, 2000);
+</script>
 </body>
 </html>"""
 

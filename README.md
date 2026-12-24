@@ -52,7 +52,7 @@ Both modes write into the exact same **isolated per-user vault** (`backups/users
 - **EXIF Metadata & GPS Map (`/map`):** Extracts camera model, resolution, timestamp, and GPS coordinates from backed-up & recovered photos using Pillow IFD parsing (`getexif()` + GPS IFD) and plots pins on an interactive Leaflet/OpenStreetMap view with search & GPS-only filters.
 - **SMS & Call Log Analytics (`/analytics`):** Unifies SMS & call logs with resolved contact names, highlights **Top Contacted Numbers**, and filters by number/name/message, type, and minimum call duration.
 - **Photo/Video Recovery & Raw Image Carver (`/carve`):** Scans `.trashed-*`, `.Trash*`, `.Recycle`, `.thumbnails`, and WhatsApp `.Statuses`/`.Links`/`.Shared` into `recovery/photos/` & `recovery/videos/`; `/carve` extracts deleted JPEG & PNG signatures from raw `.img`/`.dd`/`.raw` dumps (up to 150 MB).
-- **Restore Vault (`/restore`):** One-click downloads for cleaned `.vcf` contact cards, backed-up APK bundles, category ZIPs, and guided Android restore steps.
+- **Restore Vault & ADB Wired Restore (`/restore`):** Push backed-up photos, videos, documents, WhatsApp/Telegram media, recovered files, `.vcf` contacts (auto-triggers Android import dialog), APKs (`adb install -r`), call logs, SMS JSON, and alarm settings straight back to your Android phone via USB ADB — plus one-click manual downloads.
 - **AES-256 Encrypted ZIP Export:** Password-protect full or category ZIP downloads using `pyzipper` (`WZ_AES`).
 - **Live Progress & Parallel Uploads:** Real-time dashboard progress bar (`/api/status`), live color-coded ADB console log (`/api/adb/status`), and 4× concurrent Termux uploads (`--parallel 4`).
 - **Permanent Domain Support (Cloudflare Tunnel):** Use `server/start_cloudflare.sh` with `PUBLIC_URL` in `server/.env` so your ESP32 URL never expires.
@@ -78,7 +78,8 @@ Android V5/
 ├── server/
 │   ├── README.md                        # Server quick reference
 │   ├── server.py                        # Multi-user Flask server, auth & web vault UI
-│   ├── adb_backup.py                    # Wired USB ADB engine (all 22 categories)
+│   ├── adb_backup.py                    # Wired USB ADB backup engine (all 22 categories)
+│   ├── adb_restore.py                   # Wired USB ADB restore engine (20 categories)
 │   ├── start.sh                         # One-command macOS/Linux launcher (.venv + deps)
 │   ├── start_cloudflare.sh              # Permanent Cloudflare Tunnel launcher
 │   ├── requirements.txt                 # flask, reportlab, Pillow, pyzipper
@@ -254,6 +255,7 @@ SERVER_URL="<PUBLIC_URL>" BACKUP_TOKEN="<TOKEN>" bash backup.sh --device-info --
 | `/report`, `/report/pdf` | Login | Web/JSON audit report & printable **signed PDF forensic report** |
 | `/download/zip` | Login | Full or `?category=<subdir>` ZIP (add `&password=<pw>` for **AES-256 encryption**) |
 | `/api/adb/devices`, `/api/adb/start`, `/api/adb/stop`, `/api/adb/status` | Login | Manage wired ADB backup jobs |
+| `/api/adb/restore/start`, `/api/adb/restore/stop`, `/api/adb/restore/status` | Login | Manage wired ADB restore jobs |
 | `/api/exif`, `/api/analytics`, `/api/carve`, `/api/preview/<path>` | Login | JSON APIs for EXIF/GPS, comms analytics, carving & previews |
 | `/api/status`, `/api/progress` | Login / Token | Live upload progress streaming |
 | `/upload`, `/upload/json` | `X-Backup-Token` | SHA-256 verified file upload & JSON payload upload |
