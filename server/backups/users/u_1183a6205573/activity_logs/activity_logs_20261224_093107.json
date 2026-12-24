@@ -1,0 +1,65 @@
+{
+  "category": "activity_logs",
+  "device": "2B011FDH3006KE",
+  "source": "adb",
+  "received_at": "2026-12-24T04:01:07.650809Z",
+  "count": 1,
+  "data": [
+    {
+      "device": "2B011FDH3006KE",
+      "collected_at": "2026-12-24T09:31:07",
+      "files_saved": [
+        {
+          "file": "logcat_all_buffers_20261224_093102.txt",
+          "source": "logcat -d -b all -v threadtime",
+          "lines": 40024,
+          "size_kb": 5953.9
+        },
+        {
+          "file": "dropbox_full_20261224_093102.txt",
+          "source": "dumpsys dropbox --print",
+          "lines": 730,
+          "size_kb": 44.1
+        },
+        {
+          "file": "usagestats_full_20261224_093102.txt",
+          "source": "dumpsys usagestats",
+          "lines": 10907,
+          "size_kb": 1950.7
+        },
+        {
+          "file": "batterystats_full_20261224_093102.txt",
+          "source": "dumpsys batterystats",
+          "lines": 191724,
+          "size_kb": 21789.6
+        },
+        {
+          "file": "activity_full_20261224_093102.txt",
+          "source": "dumpsys activity recents + broadcasts",
+          "lines": 21982,
+          "size_kb": 2772.4
+        },
+        {
+          "file": "notifications_full_20261224_093102.txt",
+          "source": "dumpsys notification",
+          "lines": 5813,
+          "size_kb": 1238.5
+        },
+        {
+          "file": "power_full_20261224_093102.txt",
+          "source": "dumpsys power",
+          "lines": 2747,
+          "size_kb": 216.8
+        },
+        {
+          "file": "network_full_20261224_093102.txt",
+          "source": "dumpsys connectivity + wifi",
+          "lines": 8998,
+          "size_kb": 1238.5
+        }
+      ],
+      "total_usage_events": 5935,
+      "note": "Collected all unrooted ADB-accessible stored logs (all logcat buffers, dropbox, usagestats, batterystats, activity, notifications, power, network, and /sdcard log files). Root-only /data/misc/logd & /data/tombstones require root access."
+    }
+  ]
+}

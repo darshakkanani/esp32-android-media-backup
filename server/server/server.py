@@ -248,8 +248,17 @@ def _append_activity_for(root: Path, user_id: str, username: str, action: str, d
         "action": action,
         "detail": detail,
     }
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
     with open(act_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        fh.write(line)
+    # Mirror to global backups/reports/activity.jsonl and transfer.log
+    global_reports = BACKUP_DIR / "reports"
+    global_reports.mkdir(parents=True, exist_ok=True)
+    g_act = global_reports / "activity.jsonl"
+    if g_act.resolve() != act_path.resolve():
+        with open(g_act, "a", encoding="utf-8") as gfh:
+            gfh.write(line)
+    log.info("[%s] EVENT %-18s %s", username, action, detail)
 
 def _load_activity_for(root: Path, limit: int = 25) -> list[dict]:
     act_path = root / "reports" / "activity.jsonl"
@@ -301,12 +310,19 @@ def _append_manifest_for(root: Path, sha256: str, path: str) -> None:
     manifest.parent.mkdir(parents=True, exist_ok=True)
     with open(manifest, "a", encoding="utf-8") as fh:
         fh.write(f"{sha256}  {path}\n")
+    # Mirror to global backups/reports/sha256_manifest.txt
+    g_manifest = BACKUP_DIR / "reports" / "sha256_manifest.txt"
+    g_manifest.parent.mkdir(parents=True, exist_ok=True)
+    if g_manifest.resolve() != manifest.resolve():
+        rel_user = root.name if root.parent.name == "users" else ""
+        g_path = f"{rel_user}/{path}" if rel_user else path
+        with open(g_manifest, "a", encoding="utf-8") as gfh:
+            gfh.write(f"{sha256}  {g_path}\n")
 
 _CSV_FIELDS = ["timestamp", "original_name", "saved_name",
                "category", "size_bytes", "orig_size", "sha256", "client_mtime", "orig_path"]
 
-def _append_csv_for(root: Path, row: dict) -> None:
-    csv_path = root / "reports" / "acquisition_report.csv"
+def _write_csv_row(csv_path: Path, row: dict) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     new_file = not csv_path.exists()
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
@@ -314,6 +330,62 @@ def _append_csv_for(root: Path, row: dict) -> None:
         if new_file:
             w.writeheader()
         w.writerow({k: row.get(k, "") for k in _CSV_FIELDS})
+
+def _append_csv_for(root: Path, row: dict) -> None:
+    csv_path = root / "reports" / "acquisition_report.csv"
+    _write_csv_row(csv_path, row)
+    # Mirror to global backups/reports/acquisition_report.csv
+    g_csv = BACKUP_DIR / "reports" / "acquisition_report.csv"
+    if g_csv.resolve() != csv_path.resolve():
+        g_row = dict(row)
+        if root.parent.name == "users":
+            g_row["category"] = f"{root.name}/{row.get('category', '')}".rstrip("/")
+        _write_csv_row(g_csv, g_row)
+
+def _refresh_global_report() -> dict:
+    """Write an aggregated acquisition_report.json across all user vaults into backups/reports/."""
+    users_dir = BACKUP_DIR / "users"
+    total_files = 0
+    total_bytes = 0
+    categories: dict[str, dict] = {}
+    per_user: dict[str, dict] = {}
+    if users_dir.exists():
+        for udir in sorted(users_dir.iterdir()):
+            if not udir.is_dir():
+                continue
+            ugroups = _collect_groups(udir)
+            u_files = sum(info["count"] for info in ugroups.values())
+            u_bytes = sum(info["size_bytes"] for info in ugroups.values())
+            total_files += u_files
+            total_bytes += u_bytes
+            per_user[udir.name] = {"files": u_files, "size_mb": round(u_bytes / 1_048_576, 2)}
+            for sub, info in ugroups.items():
+                ent = categories.setdefault(sub, {"count": 0, "size_bytes": 0, "size_mb": 0.0, "last_upload": None})
+                ent["count"] += info["count"]
+                ent["size_bytes"] += info["size_bytes"]
+                ent["size_mb"] = round(ent["size_bytes"] / 1_048_576, 2)
+                if info["last_upload"] and (not ent["last_upload"] or info["last_upload"] > ent["last_upload"]):
+                    ent["last_upload"] = info["last_upload"]
+    for ent in categories.values():
+        ent.pop("size_bytes", None)
+    g_manifest = BACKUP_DIR / "reports" / "sha256_manifest.txt"
+    known_hashes = len(_load_manifest_for(BACKUP_DIR)) if g_manifest.exists() else 0
+    summary = {
+        "generated": datetime.now().isoformat(timespec="seconds"),
+        "users": per_user,
+        "categories": categories,
+        "totals": {
+            "files": total_files,
+            "size_mb": round(total_bytes / 1_048_576, 2),
+            "known_hashes": known_hashes,
+            "active_categories": sum(1 for c in categories.values() if c["count"] > 0),
+            "categories": len(categories),
+        },
+    }
+    g_json = BACKUP_DIR / "reports" / "acquisition_report.json"
+    g_json.parent.mkdir(parents=True, exist_ok=True)
+    g_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -459,6 +531,7 @@ def upload():
         "upload_file",
         f"{subdir}/{stored_name} ({size_bytes // 1024} KB)",
     )
+    _refresh_global_report()
 
     log.info("[%s] FILE  %-16s → %-26s (%d KB)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024)
     return jsonify({"ok": True, "saved": stored_name,
@@ -587,6 +660,7 @@ def upload_json():
         "upload_json",
         f"{subdir}/{fname} ({count} records)",
     )
+    _refresh_global_report()
     log.info("[%s] JSON  %-16s → %-26s (%d records)", g.user["username"], category, f"{subdir}/", count)
     return jsonify({"ok": True, "saved": fname, "category": subdir,
                     "count": count, "sha256": sha}), 200
@@ -680,6 +754,7 @@ def delete_all_backups():
                 child.unlink(missing_ok=True)
     (g.backup_root / "reports").mkdir(parents=True, exist_ok=True)
     _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "delete_all", "Purged all user vault data")
+    _refresh_global_report()
     log.info("[%s] Deleted all backed-up data.", g.user["username"])
     return redirect(url_for("dashboard", deleted="1"))
 
@@ -947,6 +1022,7 @@ def report():
     report_json = g.backup_root / "reports" / "acquisition_report.json"
     report_json.parent.mkdir(parents=True, exist_ok=True)
     report_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _refresh_global_report()
     wants_html = (
         request.args.get("format") != "json"
         and "text/html" in request.headers.get("Accept", "")
