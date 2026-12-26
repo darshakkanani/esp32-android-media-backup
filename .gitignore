@@ -44,6 +44,9 @@ server/uploads/*
 # ── ngrok URL (changes every session) ────────────────────────────────────────
 server/ngrok_url.txt
 
+# ── SQLite fallback database ──────────────────────────────────────────────────
+backups/pixelvault.db*
+
 # ── macOS ─────────────────────────────────────────────────────────────────────
 .DS_Store
 .AppleDouble

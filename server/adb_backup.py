@@ -123,19 +123,12 @@ def parse_adb_devices(output: str) -> list[dict]:
 def list_devices() -> dict:
     adb = find_adb()
     if not adb:
-        is_cloud = os.environ.get("RENDER", "").strip().lower() == "true"
-        msg = (
-            "ADB Wired USB Backup cannot run on a cloud server (Render has no access to your computer's USB port). "
-            "Run the server locally (cd server && ./start.sh) on the computer with your phone connected via USB."
-            if is_cloud
-            else "ADB is not installed on this computer. Install with: brew install android-platform-tools"
-        )
         return {
             "adb_installed": False,
             "adb_path": None,
             "adb_version": "",
             "devices": [],
-            "error": msg,
+            "error": "ADB is not installed on this computer. Install with: brew install android-platform-tools",
         }
     ver = ""
     try:
@@ -410,6 +403,8 @@ def _run_job(
                 "failed": job["failed"],
                 "updated_at": datetime.utcnow().isoformat() + "Z",
             }
+        if cb.get("db_only") and cb["db_only"]():
+            return
         sp = root / "reports" / "live_status.json"
         sp.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -425,8 +420,6 @@ def _run_job(
             data = cb["clean_contacts"](data)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         fname = f"{category}_{ts}.json"
-        dest = root / subdir / fname
-        dest.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "category": category,
             "device": serial,
@@ -435,17 +428,61 @@ def _run_job(
             "count": len(data) if isinstance(data, list) else 1,
             "data": data,
         }
-        dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        if category == "contacts" and isinstance(data, list) and data:
-            cb["write_contacts_vcf"](data, root / subdir / f"contacts_{ts}.vcf")
-        sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+        json_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+        sha = hashlib.sha256(json_bytes).hexdigest()
+        db_only = bool(cb.get("db_only") and cb["db_only"]())
+
+        if db_only and cb.get("record_json"):
+            if category == "contacts" and isinstance(data, list) and data and cb.get("record_file"):
+                lines: list[str] = []
+                for c in data:
+                    cname = c.get("name", "Unknown")
+                    cnum = c.get("number", "")
+                    parts = cname.split(" ", 1)
+                    lines.extend([
+                        "BEGIN:VCARD", "VERSION:3.0",
+                        f"FN:{cname}",
+                        f"N:{parts[-1] if len(parts) > 1 else ''};{parts[0] if parts else ''};;;",
+                    ])
+                    if cnum:
+                        lines.append(f"TEL;TYPE=CELL:{cnum}")
+                    lines.extend(["END:VCARD", ""])
+                vcf_bytes = "\r\n".join(lines).encode("utf-8")
+                vcf_name = f"contacts_{ts}.vcf"
+                cb["record_file"](
+                    user_id=user_id, device_id="default", category=subdir,
+                    original_name=vcf_name, stored_name=vcf_name,
+                    stored_rel=f"{subdir}/{vcf_name}", size_bytes=len(vcf_bytes),
+                    orig_size=len(vcf_bytes), sha256=hashlib.sha256(vcf_bytes).hexdigest(),
+                    version=1, raw_bytes=vcf_bytes,
+                )
+            cb["record_json"](
+                user_id=user_id, device_id="default", category=category,
+                subdir=subdir, filename=fname, device_label=serial,
+                sha256=sha, data=data, payload=payload,
+            )
+        else:
+            dest = root / subdir / fname
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(json_bytes)
+            if category == "contacts" and isinstance(data, list) and data:
+                cb["write_contacts_vcf"](data, root / subdir / f"contacts_{ts}.vcf")
+            if cb.get("record_json"):
+                try:
+                    cb["record_json"](
+                        user_id=user_id, device_id="default", category=category,
+                        subdir=subdir, filename=fname, device_label=serial,
+                        sha256=sha, data=data, payload=payload,
+                    )
+                except Exception:
+                    pass
         cb["append_manifest"](root, sha, f"{subdir}/{fname}")
         cnt = payload["count"]
         with _JOBS_LOCK:
             job["uploaded"] += 1
             job["records"] += cnt
         cb["append_activity"](root, user_id, username, "adb_json", f"{subdir}/{fname} ({cnt} records)")
-        log_line(f"[OK] {category} → {cnt} records saved")
+        log_line(f"[OK] {category} → {cnt} records saved{' to database' if db_only else ''}")
 
     manifest_idx = cb["load_manifest"](root)
     tmp_dir = Path(tempfile.mkdtemp(prefix="pv_adb_"))
@@ -473,11 +510,34 @@ def _run_job(
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             uid = uuid.uuid4().hex[:8]
             stored = f"{ts}_{uid}_{base}"
-            dest = root / subdir / stored
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(local_tmp), str(dest))
+            mtime = str(int(local_tmp.stat().st_mtime))
+            db_only = bool(cb.get("db_only") and cb["db_only"]())
+            if db_only and cb.get("record_file"):
+                raw_bytes = local_tmp.read_bytes()
+                local_tmp.unlink(missing_ok=True)
+                cb["record_file"](
+                    user_id=user_id, device_id="default", category=subdir,
+                    original_name=base, stored_name=stored,
+                    stored_rel=f"{subdir}/{stored}", orig_path=f"adb:{remote_path}",
+                    size_bytes=size_bytes, orig_size=size_bytes, sha256=sha,
+                    version=1, client_mtime=mtime, raw_bytes=raw_bytes,
+                )
+            else:
+                dest = root / subdir / stored
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(local_tmp), str(dest))
+                if cb.get("record_file"):
+                    try:
+                        cb["record_file"](
+                            user_id=user_id, device_id="default", category=subdir,
+                            original_name=base, stored_name=stored,
+                            stored_rel=f"{subdir}/{stored}", orig_path=f"adb:{remote_path}",
+                            size_bytes=size_bytes, orig_size=size_bytes, sha256=sha,
+                            version=1, client_mtime=mtime, file_path=dest,
+                        )
+                    except Exception:
+                        pass
             manifest_idx[sha] = f"{subdir}/{stored}"
-            mtime = str(int(dest.stat().st_mtime))
             cb["append_manifest"](root, sha, f"{subdir}/{stored}")
             cb["append_csv"](root, {
                 "timestamp": ts,
@@ -492,7 +552,7 @@ def _run_job(
             })
             with _JOBS_LOCK:
                 job["uploaded"] += 1
-            log_line(f"[OK] {base} → {subdir}/ ({size_bytes // 1024} KB)")
+            log_line(f"[OK] {base} → {subdir}/ ({size_bytes // 1024} KB){' [DB]' if db_only else ''}")
         except Exception as exc:
             local_tmp.unlink(missing_ok=True)
             with _JOBS_LOCK:
@@ -758,9 +818,32 @@ def _run_job(
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     uid = uuid.uuid4().hex[:8]
                     stored = f"{ts}_{uid}_{pkg}.apk"
-                    dest = root / "apks" / stored
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(local_tmp), str(dest))
+                    db_only = bool(cb.get("db_only") and cb["db_only"]())
+                    if db_only and cb.get("record_file"):
+                        raw_bytes = local_tmp.read_bytes()
+                        local_tmp.unlink(missing_ok=True)
+                        cb["record_file"](
+                            user_id=user_id, device_id="default", category="apks",
+                            original_name=f"{pkg}.apk", stored_name=stored,
+                            stored_rel=f"apks/{stored}", orig_path=f"adb:{apk_path}",
+                            size_bytes=size_bytes, orig_size=size_bytes, sha256=sha,
+                            version=1, client_mtime="", raw_bytes=raw_bytes,
+                        )
+                    else:
+                        dest = root / "apks" / stored
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(local_tmp), str(dest))
+                        if cb.get("record_file"):
+                            try:
+                                cb["record_file"](
+                                    user_id=user_id, device_id="default", category="apks",
+                                    original_name=f"{pkg}.apk", stored_name=stored,
+                                    stored_rel=f"apks/{stored}", orig_path=f"adb:{apk_path}",
+                                    size_bytes=size_bytes, orig_size=size_bytes, sha256=sha,
+                                    version=1, client_mtime="", file_path=dest,
+                                )
+                            except Exception:
+                                pass
                     manifest_idx[sha] = f"apks/{stored}"
                     cb["append_manifest"](root, sha, f"apks/{stored}")
                     cb["append_csv"](root, {
@@ -770,7 +853,7 @@ def _run_job(
                     })
                     with _JOBS_LOCK:
                         job["uploaded"] += 1
-                    log_line(f"[OK] {pkg}.apk → apks/ ({size_bytes // 1024} KB)")
+                    log_line(f"[OK] {pkg}.apk → apks/ ({size_bytes // 1024} KB){' [DB]' if db_only else ''}")
                 except Exception as exc:
                     local_tmp.unlink(missing_ok=True)
                     with _JOBS_LOCK:
@@ -808,12 +891,35 @@ def _run_job(
             def _save_raw_log(filename: str, content: str, source_desc: str) -> int:
                 if not content or not content.strip():
                     return 0
-                dest = root / "activity_logs" / filename
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(content, encoding="utf-8", errors="replace")
-                sha = _sha256_file(dest)
-                size_b = dest.stat().st_size
+                raw_bytes = content.encode("utf-8", errors="replace")
+                size_b = len(raw_bytes)
+                sha = hashlib.sha256(raw_bytes).hexdigest()
                 line_cnt = content.count("\n") + 1
+                mtime_s = str(int(datetime.utcnow().timestamp()))
+                db_only = bool(cb.get("db_only") and cb["db_only"]())
+                if db_only and cb.get("record_file"):
+                    cb["record_file"](
+                        user_id=user_id, device_id="default", category="activity_logs",
+                        original_name=filename, stored_name=filename,
+                        stored_rel=f"activity_logs/{filename}", orig_path=f"adb:{source_desc}",
+                        size_bytes=size_b, orig_size=size_b, sha256=sha,
+                        version=1, client_mtime=mtime_s, raw_bytes=raw_bytes,
+                    )
+                else:
+                    dest = root / "activity_logs" / filename
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw_bytes)
+                    if cb.get("record_file"):
+                        try:
+                            cb["record_file"](
+                                user_id=user_id, device_id="default", category="activity_logs",
+                                original_name=filename, stored_name=filename,
+                                stored_rel=f"activity_logs/{filename}", orig_path=f"adb:{source_desc}",
+                                size_bytes=size_b, orig_size=size_b, sha256=sha,
+                                version=1, client_mtime=mtime_s, file_path=dest,
+                            )
+                        except Exception:
+                            pass
                 cb["append_manifest"](root, sha, f"activity_logs/{filename}")
                 cb["append_csv"](root, {
                     "timestamp": ts,
@@ -823,13 +929,13 @@ def _run_job(
                     "size_bytes": size_b,
                     "orig_size": size_b,
                     "sha256": sha,
-                    "client_mtime": str(int(dest.stat().st_mtime)),
+                    "client_mtime": mtime_s,
                     "orig_path": f"adb:{source_desc}",
                 })
                 with _JOBS_LOCK:
                     job["uploaded"] += 1
                 saved_logs.append({"file": filename, "source": source_desc, "lines": line_cnt, "size_kb": round(size_b / 1024, 1)})
-                log_line(f"[OK] {filename} → {line_cnt} lines ({size_b // 1024} KB)")
+                log_line(f"[OK] {filename} → {line_cnt} lines ({size_b // 1024} KB){' [DB]' if db_only else ''}")
                 return line_cnt
 
             # 1. FULL logcat across ALL ring buffers (main, system, radio, events, crash, kernel)

@@ -2,8 +2,8 @@
 db.py — PixelVault Persistent Database Layer (PostgreSQL + SQLite)
 ==================================================================
 Supports:
-  - PostgreSQL (Render Postgres) when DATABASE_URL is set.
-  - SQLite fallback (local development) at backups/pixelvault.db when unset.
+  - PostgreSQL (local or remote) when DATABASE_URL is set.
+  - SQLite fallback at backups/pixelvault.db when unset.
 
 Stores all backup data types:
   - users               : accounts, password hashes, per-user backup tokens
@@ -313,9 +313,13 @@ def init_db(backup_dir: Path, users_file: Optional[Path] = None) -> str:
             cur = conn.cursor()
             for stmt in _schema_statements():
                 cur.execute(stmt)
-            # Safe migration for existing databases missing session_version
+            if _ENGINE == "postgresql":
+                cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1")
+        if _ENGINE == "sqlite":
+            # Safe migration for existing SQLite databases missing session_version
             try:
-                cur.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
+                with _connect() as conn:
+                    conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
             except Exception:
                 pass
         _INITIALIZED = True
@@ -333,6 +337,12 @@ def init_db(backup_dir: Path, users_file: Optional[Path] = None) -> str:
 
 def get_engine() -> str:
     return _ENGINE
+
+
+def is_db_only() -> bool:
+    """Return True when backups must be stored and served solely from the database."""
+    val = os.environ.get("DB_ONLY_STORAGE", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
 
 
 # ── Users ─────────────────────────────────────────────────────────────────────
@@ -563,16 +573,17 @@ def record_backup_file(
     version: int = 1,
     client_mtime: str = "",
     file_path: Optional[Path] = None,
+    raw_bytes: Optional[bytes] = None,
 ) -> None:
     mime_type, _ = mimetypes.guess_type(original_name)
     mime_type = mime_type or "application/octet-stream"
-    blob: Optional[bytes] = None
-    max_blob_bytes = max(0, DB_MAX_BLOB_MB) * 1024 * 1024
-    if file_path is not None and file_path.exists() and size_bytes <= max_blob_bytes:
-        try:
-            blob = file_path.read_bytes()
-        except Exception:
-            blob = None
+    blob: Optional[bytes] = raw_bytes
+    if blob is None and file_path is not None and file_path.exists():
+        if is_db_only() or size_bytes <= max(0, DB_MAX_BLOB_MB) * 1024 * 1024:
+            try:
+                blob = file_path.read_bytes()
+            except Exception:
+                blob = None
 
     now = _now_iso()
     with _connect() as conn:
@@ -1046,3 +1057,132 @@ def query_records(
 
         cur.execute(_sql(sql), tuple(params))
         return _rows_to_dicts(cur, cur.fetchall())
+
+
+def list_user_items(user_id: str, category: str = "") -> list[dict[str, Any]]:
+    """List all files & JSON backups for a user directly from the database."""
+    items: list[dict[str, Any]] = []
+    with _connect() as conn:
+        cur = conn.cursor()
+        sql_f = """
+            SELECT category, stored_name, size_bytes, created_at
+            FROM backup_files
+            WHERE user_id = ?
+        """
+        params_f: list[Any] = [user_id]
+        if category:
+            sql_f += " AND category = ?"
+            params_f.append(category)
+        sql_f += " ORDER BY id DESC"
+        cur.execute(_sql(sql_f), tuple(params_f))
+        for r in _rows_to_dicts(cur, cur.fetchall()):
+            name = r["stored_name"]
+            sz = int(r.get("size_bytes") or 0)
+            ts = str(r.get("created_at") or "")
+            items.append({
+                "category": r["category"],
+                "name": name,
+                "ext": Path(name).suffix.lower().lstrip("."),
+                "size_bytes": sz,
+                "size_kb": round(sz / 1024, 1),
+                "mtime": ts[:16].replace("T", " "),
+            })
+
+        sql_j = """
+            SELECT subdir, filename, payload_json, received_at
+            FROM backup_json_records
+            WHERE user_id = ?
+        """
+        params_j: list[Any] = [user_id]
+        if category:
+            sql_j += " AND subdir = ?"
+            params_j.append(category)
+        sql_j += " ORDER BY id DESC"
+        cur.execute(_sql(sql_j), tuple(params_j))
+        for r in _rows_to_dicts(cur, cur.fetchall()):
+            name = r["filename"]
+            sz = len((r.get("payload_json") or "").encode("utf-8"))
+            ts = str(r.get("received_at") or "")
+            items.append({
+                "category": r["subdir"],
+                "name": name,
+                "ext": Path(name).suffix.lower().lstrip("."),
+                "size_bytes": sz,
+                "size_kb": round(sz / 1024, 1),
+                "mtime": ts[:16].replace("T", " "),
+            })
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items
+
+
+def get_latest_json_data(user_id: str, subdir: str) -> Any:
+    """Return the parsed 'data' field from the most recent JSON backup in a subdir."""
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _sql(
+                """
+                SELECT payload_json FROM backup_json_records
+                WHERE user_id = ? AND subdir = ?
+                ORDER BY id DESC LIMIT 1
+                """
+            ),
+            (user_id, subdir),
+        )
+        row = cur.fetchone()
+    if not row:
+        return []
+    raw = row[0] if not isinstance(row, sqlite3.Row) else row["payload_json"]
+    try:
+        payload = json.loads(raw)
+        return payload.get("data") or []
+    except Exception:
+        return []
+
+
+def iter_user_export_items(user_id: str, category: str = "") -> list[tuple[str, bytes]]:
+    """Return (arc_path, bytes) pairs for all DB-stored files & JSON records of a user."""
+    out: list[tuple[str, bytes]] = []
+    seen: set[str] = set()
+    cat_clean = category.strip().strip("/")
+    with _connect() as conn:
+        cur = conn.cursor()
+        sql_f = """
+            SELECT category, stored_name, stored_rel, content_blob
+            FROM backup_files
+            WHERE user_id = ? AND content_blob IS NOT NULL
+        """
+        params_f: list[Any] = [user_id]
+        if cat_clean:
+            sql_f += " AND (category = ? OR stored_rel LIKE ?)"
+            params_f.extend([cat_clean, f"{cat_clean}/%"])
+        cur.execute(_sql(sql_f), tuple(params_f))
+        for r in _rows_to_dicts(cur, cur.fetchall()):
+            arc = (r.get("stored_rel") or f"{r['category']}/{r['stored_name']}").lstrip("/")
+            if arc in seen:
+                continue
+            blob = r.get("content_blob")
+            if isinstance(blob, memoryview):
+                blob = blob.tobytes()
+            if blob is not None:
+                out.append((arc, blob))
+                seen.add(arc)
+
+        sql_j = """
+            SELECT subdir, filename, payload_json
+            FROM backup_json_records
+            WHERE user_id = ?
+        """
+        params_j: list[Any] = [user_id]
+        if cat_clean:
+            sql_j += " AND subdir = ?"
+            params_j.append(cat_clean)
+        cur.execute(_sql(sql_j), tuple(params_j))
+        for r in _rows_to_dicts(cur, cur.fetchall()):
+            arc = f"{r['subdir']}/{r['filename']}".lstrip("/")
+            if arc in seen:
+                continue
+            raw = (r.get("payload_json") or "").encode("utf-8")
+            out.append((arc, raw))
+            seen.add(arc)
+    return out

@@ -76,7 +76,6 @@ import adb_restore
 import forensics
 import adb_recover
 import db
-import r2_storage
 
 from flask import (
     Flask, Response, request, jsonify, g, session,
@@ -168,8 +167,10 @@ ALLOWED_EXTS = {
 
 # ── Directory setup ────────────────────────────────────────────────────────────
 
-(BACKUP_DIR / "users").mkdir(parents=True, exist_ok=True)
-(BACKUP_DIR / "reports").mkdir(parents=True, exist_ok=True)
+_DB_ONLY_BOOT = os.environ.get("DB_ONLY_STORAGE", "").strip().lower() in ("1", "true", "yes", "on")
+if not _DB_ONLY_BOOT:
+    (BACKUP_DIR / "users").mkdir(parents=True, exist_ok=True)
+    (BACKUP_DIR / "reports").mkdir(parents=True, exist_ok=True)
 PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
 APK_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -178,14 +179,15 @@ _LOG_FILE     = _REPORT_DIR / "transfer.log"
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 
+_LOG_HANDLERS: list[logging.Handler] = [logging.StreamHandler()]
+if not _DB_ONLY_BOOT:
+    _LOG_HANDLERS.append(logging.FileHandler(str(_LOG_FILE), encoding="utf-8"))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-7s  %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(str(_LOG_FILE), encoding="utf-8"),
-    ],
+    handlers=_LOG_HANDLERS,
 )
 log = logging.getLogger("server")
 
@@ -198,7 +200,6 @@ app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = (
     os.environ.get("SESSION_COOKIE_SECURE", "").strip() in ("1", "true", "yes")
-    or os.environ.get("RENDER", "").strip().lower() == "true"
 )
 app.config["SESSION_REFRESH_EACH_REQUEST"] = False
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
@@ -218,9 +219,6 @@ _USERS_LOCK = threading.Lock()
 
 # Initialize persistent database (PostgreSQL when DATABASE_URL is set, else SQLite)
 db.init_db(BACKUP_DIR, users_file=USERS_FILE)
-
-# Initialize Cloudflare R2 object storage (when R2_* env vars are set)
-r2_storage.init_r2()
 
 def _root_identity(root: Path) -> tuple[str, str]:
     """Derive (user_id, device_id) from a user or device vault Path."""
@@ -289,39 +287,41 @@ def _user_root(user_id: str) -> Path:
     users_base = (BACKUP_DIR / "users").resolve()
     root = (users_base / user_id).resolve()
     root.relative_to(users_base)
-    subdirs = set(FILE_CATEGORY_DIRS.values()) | set(JSON_CATEGORY_DIRS.values()) | {
-        "reports",
-        "recovery/photos",
-        "recovery/videos",
-    }
-    for sub in subdirs:
-        (root / sub).mkdir(parents=True, exist_ok=True)
+    if not db.is_db_only():
+        subdirs = set(FILE_CATEGORY_DIRS.values()) | set(JSON_CATEGORY_DIRS.values()) | {
+            "reports",
+            "recovery/photos",
+            "recovery/videos",
+        }
+        for sub in subdirs:
+            (root / sub).mkdir(parents=True, exist_ok=True)
     return root
 
 def _append_activity_for(root: Path, user_id: str, username: str, action: str, detail: str = "") -> None:
-    act_path = root / "reports" / "activity.jsonl"
-    act_path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "timestamp": datetime.utcnow().isoformat() + "Z",
-        "user_id": user_id,
-        "username": username,
-        "action": action,
-        "detail": detail,
-    }
-    line = json.dumps(entry, ensure_ascii=False) + "\n"
-    with open(act_path, "a", encoding="utf-8") as fh:
-        fh.write(line)
-    # Mirror to global backups/reports/activity.jsonl and transfer.log
-    global_reports = BACKUP_DIR / "reports"
-    global_reports.mkdir(parents=True, exist_ok=True)
-    g_act = global_reports / "activity.jsonl"
-    if g_act.resolve() != act_path.resolve():
-        with open(g_act, "a", encoding="utf-8") as gfh:
-            gfh.write(line)
     try:
         db.append_activity(user_id, username, action, detail)
     except Exception as exc:
         log.warning("DB append_activity failed: %s", exc)
+    if not db.is_db_only():
+        act_path = root / "reports" / "activity.jsonl"
+        act_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "user_id": user_id,
+            "username": username,
+            "action": action,
+            "detail": detail,
+        }
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with open(act_path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+        # Mirror to global backups/reports/activity.jsonl and transfer.log
+        global_reports = BACKUP_DIR / "reports"
+        global_reports.mkdir(parents=True, exist_ok=True)
+        g_act = global_reports / "activity.jsonl"
+        if g_act.resolve() != act_path.resolve():
+            with open(g_act, "a", encoding="utf-8") as gfh:
+                gfh.write(line)
     log.info("[%s] EVENT %-18s %s", username, action, detail)
 
 def _load_activity_for(root: Path, limit: int = 25) -> list[dict]:
@@ -364,11 +364,19 @@ def _no_cache_headers(response):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     proto = request.headers.get("X-Forwarded-Proto", request.scheme)
-    if proto == "https" or os.environ.get("RENDER", "").strip().lower() == "true":
+    if proto == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 def _load_manifest_for(root: Path) -> dict[str, str]:
+    if db.is_db_only():
+        uid, did = _root_identity(root)
+        if uid and uid != "global":
+            try:
+                return db.load_manifest(uid, did)
+            except Exception as exc:
+                log.warning("DB load_manifest failed: %s", exc)
+                return {}
     manifest = root / "reports" / "sha256_manifest.txt"
     idx: dict[str, str] = {}
     if not manifest.exists():
@@ -384,6 +392,13 @@ def _load_manifest_for(root: Path) -> dict[str, str]:
     return idx
 
 def _append_manifest_for(root: Path, sha256: str, path: str) -> None:
+    try:
+        uid, did = _root_identity(root)
+        db.append_manifest(uid, did, sha256, path)
+    except Exception as exc:
+        log.warning("DB append_manifest failed: %s", exc)
+    if db.is_db_only():
+        return
     manifest = root / "reports" / "sha256_manifest.txt"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     with open(manifest, "a", encoding="utf-8") as fh:
@@ -396,11 +411,6 @@ def _append_manifest_for(root: Path, sha256: str, path: str) -> None:
         g_path = f"{rel_user}/{path}" if rel_user else path
         with open(g_manifest, "a", encoding="utf-8") as gfh:
             gfh.write(f"{sha256}  {g_path}\n")
-    try:
-        uid, did = _root_identity(root)
-        db.append_manifest(uid, did, sha256, path)
-    except Exception as exc:
-        log.warning("DB append_manifest failed: %s", exc)
 
 _CSV_FIELDS = ["timestamp", "original_name", "saved_name",
                "category", "size_bytes", "orig_size", "sha256", "client_mtime", "orig_path"]
@@ -415,6 +425,8 @@ def _write_csv_row(csv_path: Path, row: dict) -> None:
         w.writerow({k: row.get(k, "") for k in _CSV_FIELDS})
 
 def _append_csv_for(root: Path, row: dict) -> None:
+    if db.is_db_only():
+        return
     csv_path = root / "reports" / "acquisition_report.csv"
     _write_csv_row(csv_path, row)
     # Mirror to global backups/reports/acquisition_report.csv
@@ -465,9 +477,10 @@ def _refresh_global_report() -> dict:
             "categories": len(categories),
         },
     }
-    g_json = BACKUP_DIR / "reports" / "acquisition_report.json"
-    g_json.parent.mkdir(parents=True, exist_ok=True)
-    g_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if not db.is_db_only():
+        g_json = BACKUP_DIR / "reports" / "acquisition_report.json"
+        g_json.parent.mkdir(parents=True, exist_ok=True)
+        g_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     try:
         db.save_acquisition_report("global", summary)
     except Exception as exc:
@@ -698,6 +711,57 @@ def upload():
     stored_name  = f"{ts}_{uid}_{safe_name}"
     dest_path    = target_root / subdir / stored_name
 
+    db_only = db.is_db_only()
+
+    if db_only:
+        # Pure in-memory path: NEVER create any folder or file on disk
+        raw_bytes = f.read()
+        size_bytes = len(raw_bytes)
+        if size_bytes > MAX_FILE_MB * 1024 * 1024:
+            return jsonify({"ok": False, "error": f"File exceeds {MAX_FILE_MB} MB"}), 413
+        server_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if server_sha != client_sha:
+            log.error("SHA-256 mismatch %s: client=%s server=%s", f.filename, client_sha, server_sha)
+            return jsonify({"ok": False, "error": "SHA-256 mismatch"}), 422
+        version = 1
+        _append_manifest_for(target_root, server_sha, f"{subdir}/{stored_name}")
+        try:
+            orig_sz = int(request.form.get("orig_size", str(size_bytes)) or size_bytes)
+        except ValueError:
+            orig_sz = size_bytes
+        try:
+            db.record_backup_file(
+                user_id=g.user["user_id"],
+                device_id=device_id,
+                category=subdir,
+                original_name=safe_name,
+                stored_name=stored_name,
+                stored_rel=f"{subdir}/{stored_name}",
+                orig_path=request.form.get("orig_path", ""),
+                size_bytes=size_bytes,
+                orig_size=orig_sz,
+                sha256=server_sha,
+                version=version,
+                client_mtime=request.form.get("mtime", ""),
+                raw_bytes=raw_bytes,
+            )
+        except Exception as exc:
+            log.warning("DB record_backup_file failed: %s", exc)
+            return jsonify({"ok": False, "error": f"Database upload failed: {exc}"}), 500
+        storage_mode = "database"
+        _append_activity_for(
+            g.backup_root,
+            g.user["user_id"],
+            g.user["username"],
+            "upload_file",
+            f"[{device_id}] {subdir}/{stored_name} v{version} ({size_bytes // 1024} KB) [{storage_mode}]",
+        )
+        _refresh_global_report()
+        log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d, storage=%s)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version, storage_mode)
+        return jsonify({"ok": True, "saved": stored_name, "device_id": device_id,
+                        "version": version, "category": subdir, "sha256": server_sha,
+                        "storage": storage_mode}), 200
+
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     f.save(str(dest_path))
     size_bytes = dest_path.stat().st_size
@@ -712,19 +776,6 @@ def upload():
         log.error("SHA-256 mismatch %s: client=%s server=%s",
                   f.filename, client_sha, server_sha)
         return jsonify({"ok": False, "error": "SHA-256 mismatch"}), 422
-
-    r2_key = r2_storage.upload_file(
-        g.user["user_id"],
-        f"{subdir}/{stored_name}",
-        dest_path,
-        device_id=device_id,
-        metadata={"sha256": server_sha, "category": subdir, "original_name": safe_name},
-    )
-    cloud_only = r2_storage.is_cloud_only()
-    if cloud_only and not r2_key:
-        dest_path.unlink(missing_ok=True)
-        log.error("R2-only upload failed for %s/%s; local copy removed", subdir, stored_name)
-        return jsonify({"ok": False, "error": "Cloudflare R2 upload failed"}), 502
 
     _append_manifest_for(target_root, server_sha, f"{subdir}/{stored_name}")
     _append_csv_for(target_root, {
@@ -766,29 +817,31 @@ def upload():
             sha256=server_sha,
             version=version,
             client_mtime=request.form.get("mtime", ""),
-            file_path=(None if cloud_only else dest_path),
+            file_path=dest_path,
         )
     except Exception as exc:
         log.warning("DB record_backup_file failed: %s", exc)
+        if db_only:
+            dest_path.unlink(missing_ok=True)
+            return jsonify({"ok": False, "error": f"Database upload failed: {exc}"}), 500
 
-    if cloud_only:
-        # Remove local copy immediately so user backups live solely in Cloudflare R2
+    if db_only:
         dest_path.unlink(missing_ok=True)
 
+    storage_mode = "database" if db_only else "local"
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
         g.user["username"],
         "upload_file",
-        f"[{device_id}] {subdir}/{stored_name} v{version} ({size_bytes // 1024} KB){' [R2]' if r2_key else ''}",
+        f"[{device_id}] {subdir}/{stored_name} v{version} ({size_bytes // 1024} KB) [{storage_mode}]",
     )
     _refresh_global_report()
 
-    log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d, storage=%s)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version, "r2" if cloud_only else "local")
+    log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d, storage=%s)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version, storage_mode)
     return jsonify({"ok": True, "saved": stored_name, "device_id": device_id,
                     "version": version, "category": subdir, "sha256": server_sha,
-                    "storage": "r2" if cloud_only else ("r2+local" if r2_key else "local"),
-                    "r2_key": r2_key}), 200
+                    "storage": storage_mode}), 200
 
 
 def _clean_contacts(data: list) -> list:
@@ -887,7 +940,6 @@ def upload_json():
     ts     = datetime.now().strftime("%Y%m%d_%H%M%S")
     fname  = f"{category}_{ts}.json"
     dest   = g.backup_root / subdir / fname
-    dest.parent.mkdir(parents=True, exist_ok=True)
 
     payload = {
         "category":    category,
@@ -896,37 +948,106 @@ def upload_json():
         "count":       len(data) if isinstance(data, list) else 1,
         "data":        data,
     }
-    dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    json_text = json.dumps(payload, indent=2, ensure_ascii=False)
+    json_bytes = json_text.encode("utf-8")
 
-    cloud_only = r2_storage.is_cloud_only()
+    db_only = db.is_db_only()
     json_device_id = (body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default"
+
+    if db_only:
+        # Pure in-memory path: NEVER create any folder or file on disk
+        if category == "contacts" and isinstance(data, list) and data:
+            vcf_lines: list[str] = []
+            for c in data:
+                cname = c.get("name", "Unknown")
+                cnum = c.get("number", "")
+                cparts = cname.split(" ", 1)
+                cfamily = cparts[-1] if len(cparts) > 1 else ""
+                cgiven = cparts[0] if cparts else ""
+                vcf_lines.extend(["BEGIN:VCARD", "VERSION:3.0", f"FN:{cname}", f"N:{cfamily};{cgiven};;;"])
+                if cnum:
+                    vcf_lines.append(f"TEL;TYPE=CELL:{cnum}")
+                vcf_lines.extend(["END:VCARD", ""])
+            vcf_name = f"contacts_{ts}.vcf"
+            vcf_bytes = "\r\n".join(vcf_lines).encode("utf-8")
+            try:
+                db.record_backup_file(
+                    user_id=g.user["user_id"],
+                    device_id=json_device_id,
+                    category=subdir,
+                    original_name=vcf_name,
+                    stored_name=vcf_name,
+                    stored_rel=f"{subdir}/{vcf_name}",
+                    size_bytes=len(vcf_bytes),
+                    orig_size=len(vcf_bytes),
+                    sha256=hashlib.sha256(vcf_bytes).hexdigest(),
+                    version=1,
+                    raw_bytes=vcf_bytes,
+                )
+            except Exception as exc:
+                log.warning("DB record VCF failed: %s", exc)
+        sha = hashlib.sha256(json_bytes).hexdigest()
+        _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
+        try:
+            db.record_json_backup(
+                user_id=g.user["user_id"],
+                device_id=json_device_id,
+                category=category,
+                subdir=subdir,
+                filename=fname,
+                device_label=body.get("device", "unknown"),
+                sha256=sha,
+                data=data,
+                payload=payload,
+            )
+        except Exception as exc:
+            log.warning("DB record_json_backup failed: %s", exc)
+            return jsonify({"ok": False, "error": f"Database upload failed: {exc}"}), 500
+        storage_mode = "database"
+        count = payload["count"]
+        _append_activity_for(
+            g.backup_root,
+            g.user["user_id"],
+            g.user["username"],
+            "upload_json",
+            f"{subdir}/{fname} ({count} records) [{storage_mode}]",
+        )
+        _refresh_global_report()
+        log.info("[%s] JSON  %-16s → %-26s (%d records, storage=%s)", g.user["username"], category, f"{subdir}/", count, storage_mode)
+        return jsonify({"ok": True, "saved": fname, "category": subdir,
+                        "count": count, "sha256": sha,
+                        "storage": storage_mode}), 200
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json_text, encoding="utf-8")
+
     vcf_dest = None
     if category == "contacts" and isinstance(data, list) and data:
-        vcf_dest = g.backup_root / subdir / f"contacts_{ts}.vcf"
+        vcf_name = f"contacts_{ts}.vcf"
+        vcf_dest = g.backup_root / subdir / vcf_name
         _write_contacts_vcf(data, vcf_dest)
-        r2_storage.upload_file(
-            g.user["user_id"],
-            f"{subdir}/contacts_{ts}.vcf",
-            vcf_dest,
-            content_type="text/vcard",
-            device_id=json_device_id,
-        )
-        if cloud_only:
+        vcf_bytes = vcf_dest.read_bytes()
+        if db_only:
+            try:
+                db.record_backup_file(
+                    user_id=g.user["user_id"],
+                    device_id=json_device_id,
+                    category=subdir,
+                    original_name=vcf_name,
+                    stored_name=vcf_name,
+                    stored_rel=f"{subdir}/{vcf_name}",
+                    size_bytes=len(vcf_bytes),
+                    orig_size=len(vcf_bytes),
+                    sha256=hashlib.sha256(vcf_bytes).hexdigest(),
+                    version=1,
+                    raw_bytes=vcf_bytes,
+                )
+            except Exception as exc:
+                log.warning("DB record VCF failed: %s", exc)
             vcf_dest.unlink(missing_ok=True)
 
     json_bytes = dest.read_bytes()
     sha = hashlib.sha256(json_bytes).hexdigest()
-    r2_key = r2_storage.upload_bytes(
-        g.user["user_id"],
-        f"{subdir}/{fname}",
-        json_bytes,
-        content_type="application/json",
-        device_id=json_device_id,
-        metadata={"sha256": sha, "category": subdir},
-    )
-    if cloud_only and not r2_key:
-        dest.unlink(missing_ok=True)
-        return jsonify({"ok": False, "error": "Cloudflare R2 upload failed"}), 502
     _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
     try:
         db.record_json_backup(
@@ -942,24 +1063,27 @@ def upload_json():
         )
     except Exception as exc:
         log.warning("DB record_json_backup failed: %s", exc)
+        if db_only:
+            dest.unlink(missing_ok=True)
+            return jsonify({"ok": False, "error": f"Database upload failed: {exc}"}), 500
 
-    if cloud_only:
+    if db_only:
         dest.unlink(missing_ok=True)
 
+    storage_mode = "database" if db_only else "local"
     count = payload["count"]
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
         g.user["username"],
         "upload_json",
-        f"{subdir}/{fname} ({count} records){' [R2]' if r2_key else ''}",
+        f"{subdir}/{fname} ({count} records) [{storage_mode}]",
     )
     _refresh_global_report()
-    log.info("[%s] JSON  %-16s → %-26s (%d records, storage=%s)", g.user["username"], category, f"{subdir}/", count, "r2" if cloud_only else "local")
+    log.info("[%s] JSON  %-16s → %-26s (%d records, storage=%s)", g.user["username"], category, f"{subdir}/", count, storage_mode)
     return jsonify({"ok": True, "saved": fname, "category": subdir,
                     "count": count, "sha256": sha,
-                    "storage": "r2" if cloud_only else ("r2+local" if r2_key else "local"),
-                    "r2_key": r2_key}), 200
+                    "storage": storage_mode}), 200
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1149,15 +1273,15 @@ def delete_all_backups():
                 shutil.rmtree(child, ignore_errors=True)
             else:
                 child.unlink(missing_ok=True)
-    (g.backup_root / "reports").mkdir(parents=True, exist_ok=True)
+    if not db.is_db_only():
+        (g.backup_root / "reports").mkdir(parents=True, exist_ok=True)
     try:
         db.delete_user_data(g.user["user_id"])
     except Exception as exc:
         log.warning("DB delete_user_data failed: %s", exc)
-    r2_deleted = r2_storage.delete_prefix(r2_storage.user_prefix(g.user["user_id"]))
     _append_activity_for(
         g.backup_root, g.user["user_id"], g.user["username"], "delete_all",
-        f"Purged all user vault data{f' ({r2_deleted} R2 objects)' if r2_deleted else ''}",
+        "Purged all user vault data",
     )
     _refresh_global_report()
     log.info("[%s] Deleted all backed-up data.", g.user["username"])
@@ -1171,16 +1295,13 @@ def delete_all_backups():
 @app.route("/health", methods=["GET"])
 def health():
     db_info = db.db_status()
-    r2_info = r2_storage.status(check_connection=False)
     return jsonify({
         "status": "ok" if db_info.get("ok", True) else "degraded",
         "max_file_mb": MAX_FILE_MB,
-        "database": {"engine": db_info.get("engine"), "ok": db_info.get("ok", False)},
-        "r2": {
-            "enabled": r2_info.get("enabled", False),
-            "cloud_only": r2_info.get("cloud_only", False),
-            "ok": r2_info.get("ok", False),
-            "bucket": r2_info.get("bucket"),
+        "database": {
+            "engine": db_info.get("engine"),
+            "db_only": db.is_db_only(),
+            "ok": db_info.get("ok", False),
         },
     }), 200
 
@@ -1332,37 +1453,11 @@ def api_db_records():
 @app.route("/api/storage/status", methods=["GET"])
 @require_login
 def api_storage_status():
-    """Return Cloudflare R2 + database storage status for the signed-in user."""
-    r2_info = r2_storage.status(check_connection=True)
-    user_objs = r2_storage.list_objects(r2_storage.user_prefix(g.user["user_id"]), max_keys=1000) if r2_info.get("enabled") else []
+    """Return database storage status for the signed-in user."""
     return jsonify({
         "ok": True,
-        "r2": {
-            **r2_info,
-            "user_object_count": len(user_objs),
-            "user_total_bytes": sum(o["size"] for o in user_objs),
-        },
         "database": db.db_status(user_id=g.user["user_id"]),
     }), 200
-
-
-@app.route("/api/storage/presign/<path:file_id>", methods=["GET"])
-@require_login
-def api_storage_presign(file_id):
-    """Return a time-limited presigned Cloudflare R2 download URL for a user's file."""
-    if not _is_safe_file_id(file_id):
-        abort(400)
-    if not r2_storage.is_enabled():
-        return jsonify({"ok": False, "error": "Cloudflare R2 is not configured"}), 503
-    device_id = request.args.get("device_id", "default").strip() or "default"
-    try:
-        expires = int(request.args.get("expires", "3600"))
-    except ValueError:
-        expires = 3600
-    url = r2_storage.presigned_download_url(g.user["user_id"], file_id, expires_in=expires, device_id=device_id)
-    if not url:
-        return jsonify({"ok": False, "error": "Failed to generate presigned URL"}), 500
-    return jsonify({"ok": True, "url": url, "expires_in": max(60, min(expires, 86400))}), 200
 
 
 @app.route("/files", methods=["GET"])
@@ -1381,12 +1476,31 @@ def files_gallery():
         if items:
             groups[subdir] = items
 
-    total    = sum(len(v) for v in groups.values())
-    total_mb = sum(
+    total = sum(len(v) for v in groups.values())
+    total_bytes = sum(
         (g.backup_root / cat / fname).stat().st_size
         for cat, fnames in groups.items()
         for fname in fnames
-    ) / 1_048_576
+        if (g.backup_root / cat / fname).exists()
+    )
+    # Merge DB-stored media so gallery works directly from PostgreSQL
+    try:
+        db_media = db.list_user_items(g.user["user_id"])
+        img_vid_exts = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "mp4", "mov", "avi", "mkv", "3gp", "webm"}
+        for item in db_media:
+            cat = item["category"]
+            name = item["name"]
+            if item["ext"] not in img_vid_exts:
+                continue
+            existing_list = groups.setdefault(cat, [])
+            if name not in existing_list:
+                existing_list.append(name)
+                total += 1
+                total_bytes += int(item.get("size_bytes") or 0)
+        groups = {k: v for k, v in groups.items() if v}
+    except Exception as exc:
+        log.warning("DB gallery merge failed: %s", exc)
+    total_mb = total_bytes / 1_048_576
 
     shell = _shell_context()
     return render_template_string(
@@ -1415,6 +1529,13 @@ def viewer():
         for sub in dirs:
             d = g.backup_root / sub
             cat_counts[sub] = sum(1 for p in d.iterdir() if p.is_file()) if d.exists() else 0
+    try:
+        db_sum = db.user_category_summary(g.user["user_id"])
+        for sub, info in db_sum.items():
+            if info["count"] > cat_counts.get(sub, 0):
+                cat_counts[sub] = info["count"]
+    except Exception as exc:
+        log.warning("DB viewer counts merge failed: %s", exc)
 
     selected = request.args.get("category", "").strip()
     all_valid = {sub for _, dirs in sections for sub in dirs}
@@ -1423,18 +1544,34 @@ def viewer():
 
     d = g.backup_root / selected
     items = []
+    seen_names: set[str] = set()
     if d.exists():
         for p in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
             if not p.is_file():
                 continue
             st = p.stat()
             ext = p.suffix.lower().lstrip(".")
+            seen_names.add(p.name)
             items.append({
                 "name": p.name,
                 "ext": ext,
                 "size_kb": round(st.st_size / 1024, 1),
                 "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
             })
+    try:
+        for row in db.list_user_items(g.user["user_id"], category=selected):
+            if row["name"] in seen_names:
+                continue
+            seen_names.add(row["name"])
+            items.append({
+                "name": row["name"],
+                "ext": row["ext"],
+                "size_kb": row["size_kb"],
+                "mtime": row["mtime"],
+            })
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+    except Exception as exc:
+        log.warning("DB viewer items merge failed: %s", exc)
 
     shell = _shell_context()
     return render_template_string(
@@ -1460,14 +1597,6 @@ def preview_json(file_id):
     except ValueError:
         abort(403)
     if not candidate.exists() or not candidate.is_file():
-        r2_raw = r2_storage.download_bytes(g.user["user_id"], file_id)
-        if r2_raw is not None:
-            if Path(file_id).suffix.lower() == ".json":
-                try:
-                    return jsonify(json.loads(r2_raw.decode("utf-8")))
-                except Exception as exc:
-                    return jsonify({"error": f"Failed to parse JSON: {exc}"}), 500
-            return jsonify({"text": r2_raw.decode("utf-8", errors="replace")[:50000]})
         payload = db.get_json_backup_payload(g.user["user_id"], file_id)
         if payload is not None:
             return jsonify(payload)
@@ -1496,10 +1625,6 @@ def preview_json(file_id):
 def download_file(file_id):
     if not _is_safe_file_id(file_id):
         abort(400)
-    if request.args.get("redirect") == "1" and r2_storage.is_enabled():
-        url = r2_storage.presigned_download_url(g.user["user_id"], file_id, expires_in=3600)
-        if url:
-            return redirect(url, code=302)
     candidate = g.backup_root / file_id
     if not candidate.exists() or not candidate.is_file():
         name  = Path(file_id).name
@@ -1510,13 +1635,6 @@ def download_file(file_id):
                 found = p
                 break
         if not found:
-            r2_raw = r2_storage.download_bytes(g.user["user_id"], file_id)
-            if r2_raw is not None:
-                fname = Path(file_id).name
-                inline = bool(request.args.get("inline")) and Path(fname).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-                import mimetypes as _mt
-                mime = _mt.guess_type(fname)[0] or "application/octet-stream"
-                return send_file(io.BytesIO(r2_raw), mimetype=mime, as_attachment=not inline, download_name=fname)
             blob_row = db.get_backup_file_blob(g.user["user_id"], file_id)
             if blob_row and blob_row.get("content_blob") is not None:
                 fname = blob_row["stored_name"] or Path(file_id).name
@@ -1567,9 +1685,10 @@ def _build_report() -> dict:
 @require_login
 def report():
     result = _build_report()
-    report_json = g.backup_root / "reports" / "acquisition_report.json"
-    report_json.parent.mkdir(parents=True, exist_ok=True)
-    report_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    if not db.is_db_only():
+        report_json = g.backup_root / "reports" / "acquisition_report.json"
+        report_json.parent.mkdir(parents=True, exist_ok=True)
+        report_json.write_text(json.dumps(result, indent=2), encoding="utf-8")
     _refresh_global_report()
     wants_html = (
         request.args.get("format") != "json"
@@ -1611,6 +1730,8 @@ def serve_apk(filename):
 def update_progress():
     """Receive live backup progress updates from backup.sh."""
     body = request.get_json(silent=True, force=True) or {}
+    if db.is_db_only():
+        return jsonify({"ok": True}), 200
     status_path = g.backup_root / "reports" / "live_status.json"
     status_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1912,6 +2033,12 @@ def exif_map():
 def api_analytics():
     """Return normalized SMS & Call Log analytics for the signed-in user."""
     def _latest_records(sub):
+        try:
+            db_data = db.get_latest_json_data(g.user["user_id"], sub)
+            if db_data:
+                return db_data
+        except Exception as exc:
+            log.warning("DB analytics load failed for %s: %s", sub, exc)
         d = g.backup_root / sub
         if not d.exists():
             return []
@@ -2129,7 +2256,7 @@ def api_adb_restore_status():
 @app.route("/upload-direct", methods=["GET"])
 @require_login
 def direct_upload_page():
-    """Browser-based direct upload page — works on Render from any phone with no ADB."""
+    """Browser-based direct upload page — works from any phone with no ADB."""
     shell = _shell_context()
     proto = request.headers.get("X-Forwarded-Proto", request.scheme)
     host = request.headers.get("X-Forwarded-Host", request.host)
@@ -2170,8 +2297,7 @@ def direct_upload_page():
         backup_token=g.user["backup_token"],
         categories=categories,
         json_categories=json_categories,
-        r2_enabled=r2_storage.is_enabled(),
-        r2_cloud_only=r2_storage.is_cloud_only(),
+        db_only=db.is_db_only(),
         **shell,
     )
 
@@ -2240,6 +2366,9 @@ def api_adb_start():
             "append_activity": _append_activity_for,
             "clean_contacts": _clean_contacts,
             "write_contacts_vcf": _write_contacts_vcf,
+            "record_file": db.record_backup_file,
+            "record_json": db.record_json_backup,
+            "db_only": db.is_db_only,
         },
     )
     return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
@@ -2517,8 +2646,6 @@ def api_delete_device(device_id):
             db.delete_device(g.user["user_id"], device_id)
         except Exception as exc:
             log.warning("DB delete_device failed: %s", exc)
-        if delete_data:
-            r2_storage.delete_prefix(r2_storage.user_prefix(g.user["user_id"], device_id))
         return jsonify({"ok": True}), 200
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
@@ -2556,7 +2683,7 @@ def download_zip():
             root.relative_to(g.backup_root.resolve())
         except ValueError:
             abort(403)
-        if not root.exists() and not r2_storage.is_enabled():
+        if not root.exists() and not db.is_db_only():
             return jsonify({"error": f"Category '{sub}' not found"}), 404
         zip_name = f"{g.user['username']}_{sub.replace('/', '_')}.zip"
     else:
@@ -2582,19 +2709,15 @@ def download_zip():
                 arc = str(path.relative_to(g.backup_root)).replace("\\", "/")
                 zf.write(path, arc)
                 written.add(arc)
-        # 2. Include user's cloud-stored files from Cloudflare R2 (not already added)
-        if r2_storage.is_enabled():
-            base_prefix = r2_storage.user_prefix(g.user["user_id"])
-            list_prefix = f"{base_prefix}{sub.strip('/')}/" if sub else base_prefix
-            for obj in r2_storage.list_objects(list_prefix, max_keys=2000):
-                key = obj["key"]
-                arc = key[len(base_prefix):] if key.startswith(base_prefix) else key
-                if not arc or arc in written or arc.startswith("reports/") or "/reports/" in arc:
+        # 2. Include user's database-stored files & JSON records
+        try:
+            for arc, raw in db.iter_user_export_items(g.user["user_id"], category=sub):
+                if arc in written:
                     continue
-                raw = r2_storage.download_by_key(key)
-                if raw is not None:
-                    zf.writestr(arc, raw)
-                    written.add(arc)
+                zf.writestr(arc, raw)
+                written.add(arc)
+        except Exception as exc:
+            log.warning("DB zip export failed: %s", exc)
     buf.seek(0)
 
     log.info("[%s] ZIP download requested: %s (files=%d, encrypted=%s)", g.user["username"], zip_name, len(written), bool(pwd))
@@ -6906,7 +7029,7 @@ DIRECT_UPLOAD_HTML = """<!DOCTYPE html>
           <h1>Direct Phone Upload</h1>
           <p>Upload photos, videos, documents, audio, contacts, SMS, and call logs straight from your phone or browser — no ADB or USB cable required. Every file is SHA-256 verified and saved to your private cloud vault.</p>
         </div>
-        <span class="sync-pill"><span class="pulse-dot"></span><span>{% if r2_enabled and r2_cloud_only %}Cloudflare R2 (Cloud-Only){% elif r2_enabled %}Cloudflare R2 Active{% else %}Direct HTTPS Mode{% endif %}</span></span>
+        <span class="sync-pill"><span class="pulse-dot"></span><span>{% if db_only %}PostgreSQL Direct Mode{% else %}Direct HTTPS Mode{% endif %}</span></span>
       </div>
 
       <div class="du-grid">

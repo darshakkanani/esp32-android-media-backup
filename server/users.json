@@ -3,12 +3,21 @@
     "user_id": "u_1183a6205573",
     "password_hash": "scrypt:32768:8:1$fpGzUZQSkVwqjJ3H$0314398e32daa8999d6201eff0de99f93d708949b0f8174defe6bb4dbcb728bba710295dbaad6a2ddc6eda032d51d3293c62ebeaec6c25e1b500607fd4bc6299",
     "backup_token": "dj2mUkWjHtX_vndzGHoTVUcHvx6LW9VP",
+    "session_version": 1,
     "created_at": "2026-12-21T09:34:13.996860Z"
   },
   "hello": {
     "user_id": "u_d1513726106a",
     "password_hash": "scrypt:32768:8:1$sjzqTRxNqx0Z8iZW$61da604ec5be508fb51774cee0334ca646a58f574193443d71a44194832eafd7f1fbe95eb1a1adf832f3bc08b957da6fa2dc59f083ba9ab05785ac8642f5d01d",
     "backup_token": "yctyI2OgVUqTLWW5l3wuGZEUbJ7a1cMH",
+    "session_version": 1,
     "created_at": "2026-12-22T16:00:37.891397Z"
+  },
+  "test": {
+    "user_id": "u_b6c3d0b8449d",
+    "password_hash": "pbkdf2:sha256:600000$U2iu9aeAVtf832tx$baa1824a95977582e4a944f54f3ffdf4eeab19b2fe72c319b24d98c8382884b0",
+    "backup_token": "9tl94H2RKEsYr8QBPIcojgHXeEBJqsHvG5KLEh9wj1Q",
+    "session_version": 1,
+    "created_at": "2026-12-26T10:58:20.726981Z"
   }
 }
