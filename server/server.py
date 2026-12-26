@@ -6855,26 +6855,30 @@ DIRECT_UPLOAD_HTML = """<!DOCTYPE html>
   """ + _UI_HEAD + """
   <title>Direct Phone Upload · PixelVault</title>
   <style>""" + _UI_CSS + """
-    .du-grid{display:grid;grid-template-columns:1.2fr .8fr;gap:16px;align-items:start}
-    @media(max-width:980px){.du-grid{grid-template-columns:1fr}}
-    .du-panel{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:16px}
-    .du-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
-    .du-title{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px}
-    .du-sub{font-size:12px;color:var(--muted)}
-    .du-drop{border:1.5px dashed var(--border-strong, var(--border));border-radius:10px;padding:28px 18px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
-    .du-drop.drag{border-color:var(--fg);background:var(--surface-2, rgba(255,255,255,.04))}
-    .du-drop h3{font-size:14px;margin:8px 0 4px}
-    .du-drop p{font-size:12px;color:var(--muted);margin:0 0 14px}
-    .du-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
-    @media(max-width:600px){.du-row{grid-template-columns:1fr}}
-    .du-label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-weight:500}
-    .du-input,.du-select,.du-textarea{width:100%;box-sizing:border-box;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-size:13px;font-family:inherit}
-    .du-textarea{min-height:110px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;resize:vertical}
-    .du-bar{height:8px;border-radius:99px;background:var(--border);overflow:hidden;margin:10px 0 6px}
-    .du-bar-fill{height:100%;width:0;background:var(--fg);transition:width .2s}
-    .du-log{max-height:240px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.6}
+    .du-grid{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,0.92fr);gap:18px;align-items:start;width:100%}
+    .du-grid > *{min-width:0}
+    @media(max-width:1060px){.du-grid{grid-template-columns:minmax(0,1fr)}}
+    .du-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md,12px);padding:20px;margin-bottom:16px;min-width:0;max-width:100%;overflow:hidden;box-shadow:var(--shadow-sm,none)}
+    .du-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+    .du-title{display:flex;align-items:center;gap:8px;font-weight:600;font-size:.92rem;color:var(--text)}
+    .du-sub{font-size:.76rem;color:var(--text-muted);line-height:1.45}
+    .du-drop{border:1.5px dashed var(--border-strong,var(--border));border-radius:10px;padding:28px 18px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s;background:var(--bg-subtle,transparent)}
+    .du-drop.drag,.du-drop:hover{border-color:var(--text);background:var(--surface-hover,rgba(255,255,255,.04))}
+    .du-drop h3{font-size:.92rem;font-weight:600;color:var(--text);margin:8px 0 4px}
+    .du-drop p{font-size:.78rem;color:var(--text-muted);margin:0 0 14px;max-width:420px;margin-left:auto;margin-right:auto}
+    .du-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-bottom:14px}
+    .du-row > *{min-width:0}
+    @media(max-width:600px){.du-row{grid-template-columns:minmax(0,1fr)}}
+    .du-label{display:block;font-size:.75rem;color:var(--text-muted);margin-bottom:6px;font-weight:500}
+    .du-input,.du-select,.du-textarea{display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-size:.82rem;font-family:inherit;outline:none}
+    .du-input:focus,.du-select:focus,.du-textarea:focus{border-color:var(--border-strong,var(--text))}
+    .du-input[type=file]{padding:6px 8px;font-size:.78rem}
+    .du-textarea{min-height:130px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.76rem;line-height:1.5;resize:vertical}
+    .du-bar{height:8px;border-radius:999px;background:var(--border);overflow:hidden;margin:14px 0 6px}
+    .du-bar-fill{height:100%;width:0;background:var(--text);transition:width .2s}
+    .du-log{max-height:220px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem;line-height:1.6;color:var(--text-secondary,var(--text-muted));word-break:break-word}
     .du-ok{color:#10b981}.du-dup{color:#f59e0b}.du-err{color:#ef4444}
-    .du-code{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;overflow-x:auto;white-space:pre;margin:8px 0}
+    .du-code{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:11px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem;line-height:1.55;color:var(--text);white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;margin:8px 0}
     .du-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
   </style>
 </head>
@@ -6999,6 +7003,7 @@ DIRECT_UPLOAD_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+""" + _UI_SCRIPT + """
 const logEl = document.getElementById('duLog');
 const barEl = document.getElementById('duBarFill');
 const txtEl = document.getElementById('duProgressText');
