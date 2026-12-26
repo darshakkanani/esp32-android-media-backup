@@ -20,6 +20,16 @@ services:
         value: "25"
       - key: UPLOAD_TOKEN
         sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_KEY_PREFIX
+        sync: false
 
 databases:
   - name: pixelvault-db

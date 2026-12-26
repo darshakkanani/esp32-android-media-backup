@@ -1,6 +1,7 @@
 flask
 gunicorn
 psycopg[binary]
+boto3
 reportlab
 Pillow
 pyzipper

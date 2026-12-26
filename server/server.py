@@ -75,6 +75,7 @@ import adb_restore
 import forensics
 import adb_recover
 import db
+import r2_storage
 
 from flask import (
     Flask, Response, request, jsonify, g, session,
@@ -210,6 +211,9 @@ _USERS_LOCK = threading.Lock()
 
 # Initialize persistent database (PostgreSQL when DATABASE_URL is set, else SQLite)
 db.init_db(BACKUP_DIR, users_file=USERS_FILE)
+
+# Initialize Cloudflare R2 object storage (when R2_* env vars are set)
+r2_storage.init_r2()
 
 def _root_identity(root: Path) -> tuple[str, str]:
     """Derive (user_id, device_id) from a user or device vault Path."""
@@ -648,6 +652,13 @@ def upload():
         )
     except Exception as exc:
         log.warning("DB record_backup_file failed: %s", exc)
+    r2_key = r2_storage.upload_file(
+        g.user["user_id"],
+        f"{subdir}/{stored_name}",
+        dest_path,
+        device_id=device_id,
+        metadata={"sha256": server_sha, "category": subdir, "original_name": safe_name},
+    )
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
@@ -659,7 +670,8 @@ def upload():
 
     log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version)
     return jsonify({"ok": True, "saved": stored_name, "device_id": device_id,
-                    "version": version, "category": subdir, "sha256": server_sha}), 200
+                    "version": version, "category": subdir, "sha256": server_sha,
+                    "r2_key": r2_key}), 200
 
 
 def _clean_contacts(data: list) -> list:
@@ -772,13 +784,30 @@ def upload_json():
     if category == "contacts" and isinstance(data, list) and data:
         vcf_dest = g.backup_root / subdir / f"contacts_{ts}.vcf"
         _write_contacts_vcf(data, vcf_dest)
+        r2_storage.upload_file(
+            g.user["user_id"],
+            f"{subdir}/contacts_{ts}.vcf",
+            vcf_dest,
+            content_type="text/vcard",
+            device_id=(body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default",
+        )
 
-    sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+    json_bytes = dest.read_bytes()
+    sha = hashlib.sha256(json_bytes).hexdigest()
+    json_device_id = (body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default"
     _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
+    r2_key = r2_storage.upload_bytes(
+        g.user["user_id"],
+        f"{subdir}/{fname}",
+        json_bytes,
+        content_type="application/json",
+        device_id=json_device_id,
+        metadata={"sha256": sha, "category": subdir},
+    )
     try:
         db.record_json_backup(
             user_id=g.user["user_id"],
-            device_id=(body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default",
+            device_id=json_device_id,
             category=category,
             subdir=subdir,
             filename=fname,
@@ -801,7 +830,7 @@ def upload_json():
     _refresh_global_report()
     log.info("[%s] JSON  %-16s → %-26s (%d records)", g.user["username"], category, f"{subdir}/", count)
     return jsonify({"ok": True, "saved": fname, "category": subdir,
-                    "count": count, "sha256": sha}), 200
+                    "count": count, "sha256": sha, "r2_key": r2_key}), 200
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -948,7 +977,11 @@ def delete_all_backups():
         db.delete_user_data(g.user["user_id"])
     except Exception as exc:
         log.warning("DB delete_user_data failed: %s", exc)
-    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "delete_all", "Purged all user vault data")
+    r2_deleted = r2_storage.delete_prefix(r2_storage.user_prefix(g.user["user_id"]))
+    _append_activity_for(
+        g.backup_root, g.user["user_id"], g.user["username"], "delete_all",
+        f"Purged all user vault data{f' ({r2_deleted} R2 objects)' if r2_deleted else ''}",
+    )
     _refresh_global_report()
     log.info("[%s] Deleted all backed-up data.", g.user["username"])
     return redirect(url_for("dashboard", deleted="1"))
@@ -961,10 +994,12 @@ def delete_all_backups():
 @app.route("/health", methods=["GET"])
 def health():
     db_info = db.db_status()
+    r2_info = r2_storage.status(check_connection=False)
     return jsonify({
         "status": "ok" if db_info.get("ok", True) else "degraded",
         "max_file_mb": MAX_FILE_MB,
         "database": {"engine": db_info.get("engine"), "ok": db_info.get("ok", False)},
+        "r2": {"enabled": r2_info.get("enabled", False), "ok": r2_info.get("ok", False), "bucket": r2_info.get("bucket")},
     }), 200
 
 
@@ -1089,6 +1124,42 @@ def api_db_records():
     }), 200
 
 
+@app.route("/api/storage/status", methods=["GET"])
+@require_login
+def api_storage_status():
+    """Return Cloudflare R2 + database storage status for the signed-in user."""
+    r2_info = r2_storage.status(check_connection=True)
+    user_objs = r2_storage.list_objects(r2_storage.user_prefix(g.user["user_id"]), max_keys=1000) if r2_info.get("enabled") else []
+    return jsonify({
+        "ok": True,
+        "r2": {
+            **r2_info,
+            "user_object_count": len(user_objs),
+            "user_total_bytes": sum(o["size"] for o in user_objs),
+        },
+        "database": db.db_status(user_id=g.user["user_id"]),
+    }), 200
+
+
+@app.route("/api/storage/presign/<path:file_id>", methods=["GET"])
+@require_login
+def api_storage_presign(file_id):
+    """Return a time-limited presigned Cloudflare R2 download URL for a user's file."""
+    if ".." in file_id or file_id.startswith("/"):
+        abort(400)
+    if not r2_storage.is_enabled():
+        return jsonify({"ok": False, "error": "Cloudflare R2 is not configured"}), 503
+    device_id = request.args.get("device_id", "default").strip() or "default"
+    try:
+        expires = int(request.args.get("expires", "3600"))
+    except ValueError:
+        expires = 3600
+    url = r2_storage.presigned_download_url(g.user["user_id"], file_id, expires_in=expires, device_id=device_id)
+    if not url:
+        return jsonify({"ok": False, "error": "Failed to generate presigned URL"}), 500
+    return jsonify({"ok": True, "url": url, "expires_in": max(60, min(expires, 86400))}), 200
+
+
 @app.route("/files", methods=["GET"])
 @require_login
 def files_gallery():
@@ -1184,6 +1255,14 @@ def preview_json(file_id):
     except ValueError:
         abort(403)
     if not candidate.exists() or not candidate.is_file():
+        r2_raw = r2_storage.download_bytes(g.user["user_id"], file_id)
+        if r2_raw is not None:
+            if Path(file_id).suffix.lower() == ".json":
+                try:
+                    return jsonify(json.loads(r2_raw.decode("utf-8")))
+                except Exception as exc:
+                    return jsonify({"error": f"Failed to parse JSON: {exc}"}), 500
+            return jsonify({"text": r2_raw.decode("utf-8", errors="replace")[:50000]})
         payload = db.get_json_backup_payload(g.user["user_id"], file_id)
         if payload is not None:
             return jsonify(payload)
@@ -1222,6 +1301,13 @@ def download_file(file_id):
                 found = p
                 break
         if not found:
+            r2_raw = r2_storage.download_bytes(g.user["user_id"], file_id)
+            if r2_raw is not None:
+                fname = Path(file_id).name
+                inline = bool(request.args.get("inline")) and Path(fname).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+                import mimetypes as _mt
+                mime = _mt.guess_type(fname)[0] or "application/octet-stream"
+                return send_file(io.BytesIO(r2_raw), mimetype=mime, as_attachment=not inline, download_name=fname)
             blob_row = db.get_backup_file_blob(g.user["user_id"], file_id)
             if blob_row and blob_row.get("content_blob") is not None:
                 fname = blob_row["stored_name"] or Path(file_id).name
@@ -2152,6 +2238,8 @@ def api_delete_device(device_id):
             db.delete_device(g.user["user_id"], device_id)
         except Exception as exc:
             log.warning("DB delete_device failed: %s", exc)
+        if delete_data:
+            r2_storage.delete_prefix(r2_storage.user_prefix(g.user["user_id"], device_id))
         return jsonify({"ok": True}), 200
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
