@@ -65,10 +65,29 @@ _JOBS: dict[str, dict] = {}
 
 
 def find_adb() -> str | None:
+    env_adb = os.environ.get("ADB_PATH", "").strip()
+    if env_adb and os.path.isfile(env_adb) and os.access(env_adb, os.X_OK):
+        return env_adb
     adb = shutil.which("adb")
     if adb:
         return adb
-    for p in ("/opt/homebrew/bin/adb", "/usr/local/bin/adb", "/usr/bin/adb"):
+    candidates: list[str] = [
+        "/opt/homebrew/bin/adb",
+        "/usr/local/bin/adb",
+        "/usr/bin/adb",
+        os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
+        os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
+    ]
+    for sdk_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk_root = os.environ.get(sdk_var, "").strip()
+        if sdk_root:
+            candidates.insert(0, os.path.join(sdk_root, "platform-tools", "adb"))
+    # Check Homebrew Caskroom directly in case the symlink isn't on PATH
+    cask_root = Path("/opt/homebrew/Caskroom/android-platform-tools")
+    if cask_root.exists():
+        for p in sorted(cask_root.glob("*/platform-tools/adb"), reverse=True):
+            candidates.append(str(p))
+    for p in candidates:
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return None
@@ -104,12 +123,19 @@ def parse_adb_devices(output: str) -> list[dict]:
 def list_devices() -> dict:
     adb = find_adb()
     if not adb:
+        is_cloud = os.environ.get("RENDER", "").strip().lower() == "true"
+        msg = (
+            "ADB Wired USB Backup cannot run on a cloud server (Render has no access to your computer's USB port). "
+            "Run the server locally (cd server && ./start.sh) on the computer with your phone connected via USB."
+            if is_cloud
+            else "ADB is not installed on this computer. Install with: brew install android-platform-tools"
+        )
         return {
             "adb_installed": False,
             "adb_path": None,
             "adb_version": "",
             "devices": [],
-            "error": "ADB is not installed on this computer. Install with: brew install android-platform-tools",
+            "error": msg,
         }
     ver = ""
     try:

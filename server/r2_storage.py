@@ -105,6 +105,14 @@ def is_enabled() -> bool:
     return _ENABLED and _CLIENT is not None
 
 
+def is_cloud_only() -> bool:
+    """Return True when R2 is active and local disk copies should NOT be retained."""
+    if not is_enabled():
+        return False
+    val = os.environ.get("R2_ONLY_STORAGE", "true").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 def get_bucket() -> str:
     return _BUCKET
 
@@ -293,6 +301,7 @@ def status(check_connection: bool = False) -> dict[str, Any]:
     """Return R2 configuration and optional live connectivity status (no secrets)."""
     info: dict[str, Any] = {
         "enabled": is_enabled(),
+        "cloud_only": is_cloud_only(),
         "boto3_installed": _BOTO_AVAILABLE,
         "bucket": _BUCKET or None,
         "endpoint": _ENDPOINT or None,

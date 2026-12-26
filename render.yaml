@@ -30,6 +30,8 @@ services:
         sync: false
       - key: R2_KEY_PREFIX
         sync: false
+      - key: R2_ONLY_STORAGE
+        value: "true"
 
 databases:
   - name: pixelvault-db

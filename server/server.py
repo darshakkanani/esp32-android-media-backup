@@ -713,6 +713,19 @@ def upload():
                   f.filename, client_sha, server_sha)
         return jsonify({"ok": False, "error": "SHA-256 mismatch"}), 422
 
+    r2_key = r2_storage.upload_file(
+        g.user["user_id"],
+        f"{subdir}/{stored_name}",
+        dest_path,
+        device_id=device_id,
+        metadata={"sha256": server_sha, "category": subdir, "original_name": safe_name},
+    )
+    cloud_only = r2_storage.is_cloud_only()
+    if cloud_only and not r2_key:
+        dest_path.unlink(missing_ok=True)
+        log.error("R2-only upload failed for %s/%s; local copy removed", subdir, stored_name)
+        return jsonify({"ok": False, "error": "Cloudflare R2 upload failed"}), 502
+
     _append_manifest_for(target_root, server_sha, f"{subdir}/{stored_name}")
     _append_csv_for(target_root, {
         "timestamp":     ts,
@@ -753,29 +766,28 @@ def upload():
             sha256=server_sha,
             version=version,
             client_mtime=request.form.get("mtime", ""),
-            file_path=dest_path,
+            file_path=(None if cloud_only else dest_path),
         )
     except Exception as exc:
         log.warning("DB record_backup_file failed: %s", exc)
-    r2_key = r2_storage.upload_file(
-        g.user["user_id"],
-        f"{subdir}/{stored_name}",
-        dest_path,
-        device_id=device_id,
-        metadata={"sha256": server_sha, "category": subdir, "original_name": safe_name},
-    )
+
+    if cloud_only:
+        # Remove local copy immediately so user backups live solely in Cloudflare R2
+        dest_path.unlink(missing_ok=True)
+
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
         g.user["username"],
         "upload_file",
-        f"[{device_id}] {subdir}/{stored_name} v{version} ({size_bytes // 1024} KB)",
+        f"[{device_id}] {subdir}/{stored_name} v{version} ({size_bytes // 1024} KB){' [R2]' if r2_key else ''}",
     )
     _refresh_global_report()
 
-    log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version)
+    log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d, storage=%s)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version, "r2" if cloud_only else "local")
     return jsonify({"ok": True, "saved": stored_name, "device_id": device_id,
                     "version": version, "category": subdir, "sha256": server_sha,
+                    "storage": "r2" if cloud_only else ("r2+local" if r2_key else "local"),
                     "r2_key": r2_key}), 200
 
 
@@ -886,6 +898,9 @@ def upload_json():
     }
     dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    cloud_only = r2_storage.is_cloud_only()
+    json_device_id = (body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default"
+    vcf_dest = None
     if category == "contacts" and isinstance(data, list) and data:
         vcf_dest = g.backup_root / subdir / f"contacts_{ts}.vcf"
         _write_contacts_vcf(data, vcf_dest)
@@ -894,13 +909,13 @@ def upload_json():
             f"{subdir}/contacts_{ts}.vcf",
             vcf_dest,
             content_type="text/vcard",
-            device_id=(body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default",
+            device_id=json_device_id,
         )
+        if cloud_only:
+            vcf_dest.unlink(missing_ok=True)
 
     json_bytes = dest.read_bytes()
     sha = hashlib.sha256(json_bytes).hexdigest()
-    json_device_id = (body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default"
-    _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
     r2_key = r2_storage.upload_bytes(
         g.user["user_id"],
         f"{subdir}/{fname}",
@@ -909,6 +924,10 @@ def upload_json():
         device_id=json_device_id,
         metadata={"sha256": sha, "category": subdir},
     )
+    if cloud_only and not r2_key:
+        dest.unlink(missing_ok=True)
+        return jsonify({"ok": False, "error": "Cloudflare R2 upload failed"}), 502
+    _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
     try:
         db.record_json_backup(
             user_id=g.user["user_id"],
@@ -924,18 +943,23 @@ def upload_json():
     except Exception as exc:
         log.warning("DB record_json_backup failed: %s", exc)
 
+    if cloud_only:
+        dest.unlink(missing_ok=True)
+
     count = payload["count"]
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
         g.user["username"],
         "upload_json",
-        f"{subdir}/{fname} ({count} records)",
+        f"{subdir}/{fname} ({count} records){' [R2]' if r2_key else ''}",
     )
     _refresh_global_report()
-    log.info("[%s] JSON  %-16s → %-26s (%d records)", g.user["username"], category, f"{subdir}/", count)
+    log.info("[%s] JSON  %-16s → %-26s (%d records, storage=%s)", g.user["username"], category, f"{subdir}/", count, "r2" if cloud_only else "local")
     return jsonify({"ok": True, "saved": fname, "category": subdir,
-                    "count": count, "sha256": sha, "r2_key": r2_key}), 200
+                    "count": count, "sha256": sha,
+                    "storage": "r2" if cloud_only else ("r2+local" if r2_key else "local"),
+                    "r2_key": r2_key}), 200
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1152,7 +1176,12 @@ def health():
         "status": "ok" if db_info.get("ok", True) else "degraded",
         "max_file_mb": MAX_FILE_MB,
         "database": {"engine": db_info.get("engine"), "ok": db_info.get("ok", False)},
-        "r2": {"enabled": r2_info.get("enabled", False), "ok": r2_info.get("ok", False), "bucket": r2_info.get("bucket")},
+        "r2": {
+            "enabled": r2_info.get("enabled", False),
+            "cloud_only": r2_info.get("cloud_only", False),
+            "ok": r2_info.get("ok", False),
+            "bucket": r2_info.get("bucket"),
+        },
     }), 200
 
 
@@ -1467,6 +1496,10 @@ def preview_json(file_id):
 def download_file(file_id):
     if not _is_safe_file_id(file_id):
         abort(400)
+    if request.args.get("redirect") == "1" and r2_storage.is_enabled():
+        url = r2_storage.presigned_download_url(g.user["user_id"], file_id, expires_in=3600)
+        if url:
+            return redirect(url, code=302)
     candidate = g.backup_root / file_id
     if not candidate.exists() or not candidate.is_file():
         name  = Path(file_id).name
@@ -2442,18 +2475,18 @@ def api_device_duplicates():
 @app.route("/download/zip", methods=["GET"])
 @require_login
 def download_zip():
-    """Stream the logged-in user's backup folder as a ZIP (optionally AES-256 encrypted with ?password=)."""
+    """Stream the logged-in user's backup folder as a ZIP (from disk and/or Cloudflare R2)."""
     sub = request.args.get("category", "").strip()
     pwd = request.args.get("password", "").strip()
     if sub:
-        if ".." in sub or sub.startswith("/"):
+        if not _is_safe_file_id(sub):
             abort(400)
         root = (g.backup_root / sub).resolve()
         try:
             root.relative_to(g.backup_root.resolve())
         except ValueError:
             abort(403)
-        if not root.exists():
+        if not root.exists() and not r2_storage.is_enabled():
             return jsonify({"error": f"Category '{sub}' not found"}), 404
         zip_name = f"{g.user['username']}_{sub.replace('/', '_')}.zip"
     else:
@@ -2462,22 +2495,39 @@ def download_zip():
     _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "download_zip", f"{sub or 'all'}{' (encrypted)' if pwd else ''}")
 
     buf = io.BytesIO()
-    if pwd and pyzipper is not None:
-        with pyzipper.AESZipFile(buf, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
+    zf_ctx = (
+        pyzipper.AESZipFile(buf, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES)
+        if (pwd and pyzipper is not None)
+        else zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, allowZip64=True)
+    )
+    written: set[str] = set()
+    with zf_ctx as zf:
+        if pwd and pyzipper is not None:
             zf.setpassword(pwd.encode("utf-8"))
+        # 1. Include any files present on local disk
+        if root.exists():
             for path in root.rglob("*"):
                 if not path.is_file() or "reports" in path.parts:
                     continue
-                zf.write(path, path.relative_to(g.backup_root))
-    else:
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-            for path in root.rglob("*"):
-                if not path.is_file() or "reports" in path.parts:
+                arc = str(path.relative_to(g.backup_root)).replace("\\", "/")
+                zf.write(path, arc)
+                written.add(arc)
+        # 2. Include user's cloud-stored files from Cloudflare R2 (not already added)
+        if r2_storage.is_enabled():
+            base_prefix = r2_storage.user_prefix(g.user["user_id"])
+            list_prefix = f"{base_prefix}{sub.strip('/')}/" if sub else base_prefix
+            for obj in r2_storage.list_objects(list_prefix, max_keys=2000):
+                key = obj["key"]
+                arc = key[len(base_prefix):] if key.startswith(base_prefix) else key
+                if not arc or arc in written or arc.startswith("reports/") or "/reports/" in arc:
                     continue
-                zf.write(path, path.relative_to(g.backup_root))
+                raw = r2_storage.download_by_key(key)
+                if raw is not None:
+                    zf.writestr(arc, raw)
+                    written.add(arc)
     buf.seek(0)
 
-    log.info("[%s] ZIP download requested: %s (encrypted=%s)", g.user["username"], zip_name, bool(pwd))
+    log.info("[%s] ZIP download requested: %s (files=%d, encrypted=%s)", g.user["username"], zip_name, len(written), bool(pwd))
     return send_file(buf, mimetype="application/zip", as_attachment=True, download_name=zip_name)
 
 
