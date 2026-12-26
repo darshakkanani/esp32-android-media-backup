@@ -1,4 +1,5 @@
 flask
+gunicorn
 reportlab
 Pillow
 pyzipper
