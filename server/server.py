@@ -42,6 +42,7 @@ import shutil
 import hashlib
 import logging
 import secrets
+import time
 import zipfile
 import threading
 import urllib.parse
@@ -192,8 +193,14 @@ log = logging.getLogger("server")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = (MAX_FILE_MB + 10) * 1024 * 1024
+app.config["SESSION_COOKIE_NAME"] = "pv_session"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = (
+    os.environ.get("SESSION_COOKIE_SECURE", "").strip() in ("1", "true", "yes")
+    or os.environ.get("RENDER", "").strip().lower() == "true"
+)
+app.config["SESSION_REFRESH_EACH_REQUEST"] = False
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
 
 _SECRET_FILE = _BASE_DIR / ".secret_key"
@@ -348,11 +355,17 @@ def _load_activity_for(root: Path, limit: int = 25) -> list[dict]:
 
 @app.after_request
 def _no_cache_headers(response):
-    """Prevent browsers/proxies from caching user-scoped responses across sessions."""
+    """Prevent caching user-scoped responses and attach standard security headers."""
     if not request.path.startswith("/payloads/") and not request.path.startswith("/apk/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    proto = request.headers.get("X-Forwarded-Proto", request.scheme)
+    if proto == "https" or os.environ.get("RENDER", "").strip().lower() == "true":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 def _load_manifest_for(root: Path) -> dict[str, str]:
@@ -482,13 +495,99 @@ def _sha256_file(path: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+# ── Auth security helpers ──────────────────────────────────────────────────────
+
+_AUTH_ATTEMPTS_LOCK = threading.Lock()
+_AUTH_ATTEMPTS: dict[str, list[float]] = {}
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_WINDOW_SEC = 300   # 5 minutes
+SIGNUP_MAX_ATTEMPTS = 10
+SIGNUP_WINDOW_SEC = 600  # 10 minutes
+
+
+def _client_ip() -> str:
+    fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return fwd or (request.remote_addr or "unknown")
+
+
+def _is_rate_limited(bucket: str, key: str, limit: int, window_sec: int) -> bool:
+    now = time.time()
+    rk = f"{bucket}:{key}"
+    with _AUTH_ATTEMPTS_LOCK:
+        hits = [t for t in _AUTH_ATTEMPTS.get(rk, []) if (now - t) < window_sec]
+        _AUTH_ATTEMPTS[rk] = hits
+        return len(hits) >= limit
+
+
+def _record_attempt(bucket: str, key: str) -> None:
+    now = time.time()
+    rk = f"{bucket}:{key}"
+    with _AUTH_ATTEMPTS_LOCK:
+        hits = _AUTH_ATTEMPTS.setdefault(rk, [])
+        hits.append(now)
+
+
+def _clear_attempts(bucket: str, key: str) -> None:
+    rk = f"{bucket}:{key}"
+    with _AUTH_ATTEMPTS_LOCK:
+        _AUTH_ATTEMPTS.pop(rk, None)
+
+
+def _validate_password(pw: str) -> str:
+    if len(pw) < 8:
+        return "Password must be at least 8 characters."
+    if not re.search(r"[A-Za-z]", pw) or not re.search(r"\d", pw):
+        return "Password must include at least one letter and one number."
+    return ""
+
+
+def _hash_password(pw: str) -> str:
+    return generate_password_hash(pw, method="pbkdf2:sha256:600000")
+
+
+def _is_safe_file_id(file_id: str) -> bool:
+    if not file_id or "\x00" in file_id or "\\" in file_id:
+        return False
+    decoded = urllib.parse.unquote(file_id)
+    if ".." in file_id or ".." in decoded or decoded.startswith("/") or file_id.startswith("/"):
+        return False
+    return True
+
+
+def _verify_same_origin() -> bool:
+    """Block cross-site POST requests without modifying existing HTML form templates."""
+    origin = request.headers.get("Origin", "").strip()
+    referer = request.headers.get("Referer", "").strip()
+    target_host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip().lower()
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        return (parsed.netloc or "").lower() == target_host
+    if referer:
+        parsed = urllib.parse.urlparse(referer)
+        return (parsed.netloc or "").lower() == target_host
+    return True
+
+
+def _establish_session(username: str, user_info: dict) -> None:
+    session.clear()
+    session.permanent = True
+    session["username"] = username
+    session["user_id"] = user_info["user_id"]
+    session["session_ver"] = int(user_info.get("session_version") or 1)
+    session["csrf_token"] = secrets.token_urlsafe(24)
+
+
 # ── Auth decorators ────────────────────────────────────────────────────────────
 
 def require_token(fn):
-    """Authenticate upload requests via per-user X-Backup-Token (or scoped legacy UPLOAD_TOKEN)."""
+    """Authenticate upload requests via per-user X-Backup-Token or Bearer token."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         provided = request.headers.get("X-Backup-Token", "").strip()
+        if not provided:
+            auth_hdr = request.headers.get("Authorization", "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                provided = auth_hdr[7:].strip()
         user = _find_user_by_token(provided)
         if user:
             g.user = user
@@ -498,19 +597,23 @@ def require_token(fn):
             g.user = {"username": "legacy", "user_id": "legacy"}
             g.backup_root = _user_root("legacy")
             return fn(*args, **kwargs)
-        log.warning("Upload auth failure from %s", request.remote_addr)
+        log.warning("Upload auth failure from %s", _client_ip())
         return jsonify({"ok": False, "error": "Unauthorized — valid X-Backup-Token required"}), 401
     return wrapper
 
+
 def require_login(fn):
-    """Protect browser dashboard/gallery/API routes with strict session + user_id validation."""
+    """Protect browser dashboard/gallery/API routes with strict session + version validation."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         uname = session.get("username", "")
         uid   = session.get("user_id", "")
+        sver  = session.get("session_ver")
         users = _load_users()
         info  = users.get(uname)
-        if not uname or not uid or not info or info.get("user_id") != uid:
+        expected_ver = int(info.get("session_version") or 1) if info else -1
+        ver_ok = (sver is None and expected_ver == 1) or (sver is not None and int(sver) == expected_ver)
+        if not uname or not uid or not info or info.get("user_id") != uid or not ver_ok:
             session.clear()
             accept = request.headers.get("Accept", "")
             report_as_json = request.path == "/report" and (
@@ -519,6 +622,8 @@ def require_login(fn):
             if request.path.startswith("/api/") or report_as_json:
                 return jsonify({"ok": False, "error": "Unauthorized — login required"}), 401
             return redirect(url_for("login"))
+        if not session.get("csrf_token"):
+            session["csrf_token"] = secrets.token_urlsafe(24)
         g.user = {"username": uname, **info}
         g.backup_root = _user_root(info["user_id"])
         return fn(*args, **kwargs)
@@ -843,16 +948,20 @@ def login():
     if request.method == "POST":
         uname = request.form.get("username", "").strip().lower()
         pw    = request.form.get("password", "")
+        ip    = _client_ip()
+        rl_key = f"{ip}:{uname}"
+        if _is_rate_limited("login", rl_key, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC):
+            error = "Too many failed login attempts. Please wait 5 minutes and try again."
+            return render_template_string(AUTH_HTML, mode="login", error=error), 429
         users = _load_users()
         user  = users.get(uname)
         if user and check_password_hash(user["password_hash"], pw):
-            session.clear()
-            session.permanent = True
-            session["username"] = uname
-            session["user_id"]  = user["user_id"]
+            _clear_attempts("login", rl_key)
+            _establish_session(uname, user)
             root = _user_root(user["user_id"])
             _append_activity_for(root, user["user_id"], uname, "login", "Signed in to vault")
             return redirect(url_for("dashboard"))
+        _record_attempt("login", rl_key)
         error = "Invalid username or password."
     return render_template_string(AUTH_HTML, mode="login", error=error)
 
@@ -861,31 +970,35 @@ def login():
 def signup():
     error = ""
     if request.method == "POST":
+        ip = _client_ip()
+        if _is_rate_limited("signup", ip, SIGNUP_MAX_ATTEMPTS, SIGNUP_WINDOW_SEC):
+            error = "Too many signup attempts from this IP. Please try again later."
+            return render_template_string(AUTH_HTML, mode="signup", error=error), 429
         uname = request.form.get("username", "").strip().lower()
         pw    = request.form.get("password", "")
+        pw_err = _validate_password(pw)
         if not re.fullmatch(r"[a-z0-9_-]{3,32}", uname):
             error = "Username must be 3-32 chars (a-z, 0-9, _, -)."
-        elif len(pw) < 6:
-            error = "Password must be at least 6 characters."
+        elif pw_err:
+            error = pw_err
         else:
             users = _load_users()
             if uname in users:
                 error = "Username already exists."
             else:
+                _record_attempt("signup", ip)
                 uid = "u_" + secrets.token_hex(6)
                 users[uname] = {
-                    "user_id":       uid,
-                    "password_hash": generate_password_hash(pw),
-                    "backup_token":  secrets.token_urlsafe(24),
-                    "created_at":    datetime.utcnow().isoformat() + "Z",
+                    "user_id":         uid,
+                    "password_hash":   _hash_password(pw),
+                    "backup_token":    secrets.token_urlsafe(32),
+                    "session_version": 1,
+                    "created_at":      datetime.utcnow().isoformat() + "Z",
                 }
                 _save_users(users)
                 root = _user_root(uid)
                 _append_activity_for(root, uid, uname, "signup", "Provisioned isolated vault")
-                session.clear()
-                session.permanent = True
-                session["username"] = uname
-                session["user_id"]  = uid
+                _establish_session(uname, users[uname])
                 log.info("New user registered: %s (%s)", uname, uid)
                 return redirect(url_for("dashboard"))
     return render_template_string(AUTH_HTML, mode="signup", error=error)
@@ -902,63 +1015,101 @@ def api_auth_login():
     body = request.get_json(silent=True, force=True) or {}
     uname = (body.get("username") or "").strip().lower()
     pw    = body.get("password") or ""
+    ip    = _client_ip()
+    rl_key = f"{ip}:{uname}"
+    if _is_rate_limited("login", rl_key, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC):
+        return jsonify({"ok": False, "error": "Too many failed login attempts. Try again in 5 minutes."}), 429
     users = _load_users()
     user  = users.get(uname)
     if not user or not check_password_hash(user["password_hash"], pw):
+        _record_attempt("login", rl_key)
         return jsonify({"ok": False, "error": "Invalid username or password."}), 401
-    session.clear()
-    session.permanent = True
-    session["username"] = uname
-    session["user_id"]  = user["user_id"]
+    _clear_attempts("login", rl_key)
+    _establish_session(uname, user)
     root = _user_root(user["user_id"])
-    _append_activity_for(root, user["user_id"], uname, "login", "Signed in via React web app")
-    return jsonify({"ok": True, "username": uname, "user_id": user["user_id"]}), 200
+    _append_activity_for(root, user["user_id"], uname, "login", "Signed in via API")
+    return jsonify({
+        "ok": True,
+        "username": uname,
+        "user_id": user["user_id"],
+        "csrf_token": session["csrf_token"],
+    }), 200
 
 
 @app.route("/api/auth/signup", methods=["POST"])
 def api_auth_signup():
+    ip = _client_ip()
+    if _is_rate_limited("signup", ip, SIGNUP_MAX_ATTEMPTS, SIGNUP_WINDOW_SEC):
+        return jsonify({"ok": False, "error": "Too many signup attempts. Please try again later."}), 429
     body = request.get_json(silent=True, force=True) or {}
     uname = (body.get("username") or "").strip().lower()
     pw    = body.get("password") or ""
     if not re.fullmatch(r"[a-z0-9_-]{3,32}", uname):
         return jsonify({"ok": False, "error": "Username must be 3-32 chars (a-z, 0-9, _, -)."}), 400
-    if len(pw) < 6:
-        return jsonify({"ok": False, "error": "Password must be at least 6 characters."}), 400
+    pw_err = _validate_password(pw)
+    if pw_err:
+        return jsonify({"ok": False, "error": pw_err}), 400
     users = _load_users()
     if uname in users:
         return jsonify({"ok": False, "error": "Username already exists."}), 409
+    _record_attempt("signup", ip)
     uid = "u_" + secrets.token_hex(6)
     users[uname] = {
-        "user_id":       uid,
-        "password_hash": generate_password_hash(pw),
-        "backup_token":  secrets.token_urlsafe(24),
-        "created_at":    datetime.utcnow().isoformat() + "Z",
+        "user_id":         uid,
+        "password_hash":   _hash_password(pw),
+        "backup_token":    secrets.token_urlsafe(32),
+        "session_version": 1,
+        "created_at":      datetime.utcnow().isoformat() + "Z",
     }
     _save_users(users)
     root = _user_root(uid)
-    _append_activity_for(root, uid, uname, "signup", "Provisioned isolated vault via React web app")
-    session.clear()
-    session.permanent = True
-    session["username"] = uname
-    session["user_id"]  = uid
-    return jsonify({"ok": True, "username": uname, "user_id": uid}), 201
+    _append_activity_for(root, uid, uname, "signup", "Provisioned isolated vault via API")
+    _establish_session(uname, users[uname])
+    return jsonify({
+        "ok": True,
+        "username": uname,
+        "user_id": uid,
+        "csrf_token": session["csrf_token"],
+    }), 201
 
 
 @app.route("/api/auth/logout", methods=["POST"])
 def api_auth_logout():
+    if not _verify_same_origin():
+        return jsonify({"ok": False, "error": "Cross-site request blocked"}), 403
     session.clear()
     return jsonify({"ok": True}), 200
+
+
+@app.route("/api/auth/logout-all", methods=["POST"])
+@require_login
+def api_auth_logout_all():
+    """Revoke every active session cookie for the signed-in user."""
+    if not _verify_same_origin():
+        return jsonify({"ok": False, "error": "Cross-site request blocked"}), 403
+    try:
+        db.bump_session_version(g.user["user_id"])
+    except Exception as exc:
+        log.warning("DB bump_session_version failed: %s", exc)
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "logout_all", "Revoked all active sessions")
+    session.clear()
+    return jsonify({"ok": True, "message": "All sessions revoked."}), 200
 
 
 @app.route("/account/rotate-token", methods=["POST"])
 @require_login
 def rotate_token():
+    if not _verify_same_origin():
+        abort(403)
     users = _load_users()
     uname = g.user["username"]
     if uname in users:
-        users[uname]["backup_token"] = secrets.token_urlsafe(24)
+        users[uname]["backup_token"] = secrets.token_urlsafe(32)
+        new_ver = int(users[uname].get("session_version") or 1) + 1
+        users[uname]["session_version"] = new_ver
         _save_users(users)
-        _append_activity_for(g.backup_root, g.user["user_id"], uname, "rotate_token", "Rotated X-Backup-Token")
+        session["session_ver"] = new_ver
+        _append_activity_for(g.backup_root, g.user["user_id"], uname, "rotate_token", "Rotated X-Backup-Token and invalidated other sessions")
     return redirect(url_for("dashboard"))
 
 
@@ -966,6 +1117,8 @@ def rotate_token():
 @require_login
 def delete_all_backups():
     """Delete all backed-up files, recovered media, and reports for the signed-in user."""
+    if not _verify_same_origin():
+        abort(403)
     if g.backup_root.exists():
         for child in list(g.backup_root.iterdir()):
             if child.is_dir():
@@ -1004,7 +1157,7 @@ def health():
 
 
 def _collect_groups(root: Path) -> dict:
-    """Per-category file counts for the signed-in user's vault."""
+    """Per-category file counts strictly scoped to one user's vault (disk + DB merged)."""
     seen_dirs: set = set()
     groups: dict = {}
     for subdir in list(FILE_CATEGORY_DIRS.values()) + list(JSON_CATEGORY_DIRS.values()):
@@ -1028,6 +1181,28 @@ def _collect_groups(root: Path) -> dict:
             "files": sorted((p.name for p in files), reverse=True)[:10],
             "last_upload": datetime.fromtimestamp(last).isoformat(timespec="seconds") if last else None,
         }
+    # Merge database records strictly for this user_id so data persists across ephemeral disks
+    uid, _ = _root_identity(root)
+    if uid and uid != "global":
+        try:
+            db_summary = db.user_category_summary(uid)
+            for subdir, dinfo in db_summary.items():
+                ent = groups.setdefault(subdir, {
+                    "count": 0, "size_bytes": 0, "size_mb": 0,
+                    "files": [], "last_upload": None,
+                })
+                if dinfo["count"] > ent["count"]:
+                    ent["count"] = dinfo["count"]
+                if dinfo["size_bytes"] > ent["size_bytes"]:
+                    ent["size_bytes"] = dinfo["size_bytes"]
+                    ent["size_mb"] = round(ent["size_bytes"] / 1_048_576, 2)
+                if dinfo["files"]:
+                    merged = list(dict.fromkeys(ent["files"] + dinfo["files"]))[:10]
+                    ent["files"] = merged
+                if dinfo["last_upload"] and (not ent["last_upload"] or dinfo["last_upload"] > ent["last_upload"]):
+                    ent["last_upload"] = dinfo["last_upload"]
+        except Exception as exc:
+            log.warning("DB user_category_summary merge failed for %s: %s", uid, exc)
     return groups
 
 
@@ -1079,6 +1254,7 @@ def api_me():
         "username": g.user["username"],
         "user_id": g.user["user_id"],
         "created_at": g.user.get("created_at", ""),
+        "csrf_token": session.get("csrf_token", ""),
     }), 200
 
 
@@ -1145,7 +1321,7 @@ def api_storage_status():
 @require_login
 def api_storage_presign(file_id):
     """Return a time-limited presigned Cloudflare R2 download URL for a user's file."""
-    if ".." in file_id or file_id.startswith("/"):
+    if not _is_safe_file_id(file_id):
         abort(400)
     if not r2_storage.is_enabled():
         return jsonify({"ok": False, "error": "Cloudflare R2 is not configured"}), 503
@@ -1247,7 +1423,7 @@ def viewer():
 @require_login
 def preview_json(file_id):
     """Return parsed JSON or text preview for a backed-up file."""
-    if ".." in file_id or file_id.startswith("/"):
+    if not _is_safe_file_id(file_id):
         abort(400)
     candidate = g.backup_root / file_id
     try:
@@ -1289,7 +1465,7 @@ def preview_json(file_id):
 @app.route("/download/<path:file_id>", methods=["GET"])
 @require_login
 def download_file(file_id):
-    if ".." in file_id or file_id.startswith("/"):
+    if not _is_safe_file_id(file_id):
         abort(400)
     candidate = g.backup_root / file_id
     if not candidate.exists() or not candidate.is_file():

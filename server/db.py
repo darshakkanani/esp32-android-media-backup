@@ -157,6 +157,7 @@ def _schema_statements() -> list[str]:
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
             backup_token TEXT UNIQUE NOT NULL,
+            session_version INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL
         )
         """,
@@ -312,6 +313,11 @@ def init_db(backup_dir: Path, users_file: Optional[Path] = None) -> str:
             cur = conn.cursor()
             for stmt in _schema_statements():
                 cur.execute(stmt)
+            # Safe migration for existing databases missing session_version
+            try:
+                cur.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
+            except Exception:
+                pass
         _INITIALIZED = True
         log.info(
             "Database initialized (engine=%s%s)",
@@ -358,7 +364,7 @@ def migrate_legacy_users(users_file: Path) -> int:
 def load_users() -> dict[str, dict[str, Any]]:
     with _connect() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT user_id, username, password_hash, backup_token, created_at FROM users")
+        cur.execute("SELECT user_id, username, password_hash, backup_token, session_version, created_at FROM users")
         rows = _rows_to_dicts(cur, cur.fetchall())
     result: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -366,6 +372,7 @@ def load_users() -> dict[str, dict[str, Any]]:
             "user_id": r["user_id"],
             "password_hash": r["password_hash"],
             "backup_token": r["backup_token"],
+            "session_version": int(r.get("session_version") or 1),
             "created_at": r["created_at"],
         }
     return result
@@ -373,30 +380,96 @@ def load_users() -> dict[str, dict[str, Any]]:
 
 def save_user(username: str, info: dict[str, Any]) -> None:
     created = info.get("created_at") or _now_iso()
+    sver = int(info.get("session_version") or 1)
     with _connect() as conn:
         cur = conn.cursor()
         if _ENGINE == "postgresql":
             cur.execute(
                 """
-                INSERT INTO users (user_id, username, password_hash, backup_token, created_at)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO users (user_id, username, password_hash, backup_token, session_version, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT (username) DO UPDATE SET
                     password_hash = EXCLUDED.password_hash,
-                    backup_token = EXCLUDED.backup_token
+                    backup_token = EXCLUDED.backup_token,
+                    session_version = EXCLUDED.session_version
                 """,
-                (info["user_id"], username, info["password_hash"], info["backup_token"], created),
+                (info["user_id"], username, info["password_hash"], info["backup_token"], sver, created),
             )
         else:
             cur.execute(
                 """
-                INSERT INTO users (user_id, username, password_hash, backup_token, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO users (user_id, username, password_hash, backup_token, session_version, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(username) DO UPDATE SET
                     password_hash = excluded.password_hash,
-                    backup_token = excluded.backup_token
+                    backup_token = excluded.backup_token,
+                    session_version = excluded.session_version
                 """,
-                (info["user_id"], username, info["password_hash"], info["backup_token"], created),
+                (info["user_id"], username, info["password_hash"], info["backup_token"], sver, created),
             )
+
+
+def bump_session_version(user_id: str) -> int:
+    """Increment a user's session_version to invalidate all existing sessions immediately."""
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _sql("UPDATE users SET session_version = COALESCE(session_version, 1) + 1 WHERE user_id = ?"),
+            (user_id,),
+        )
+        cur.execute(_sql("SELECT session_version FROM users WHERE user_id = ?"), (user_id,))
+        row = cur.fetchone()
+    return int(row[0]) if row else 1
+
+
+def user_category_summary(user_id: str) -> dict[str, dict[str, Any]]:
+    """Aggregate backup file & JSON record counts strictly scoped to one user_id."""
+    summary: dict[str, dict[str, Any]] = {}
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _sql(
+                """
+                SELECT category, stored_name, size_bytes, created_at
+                FROM backup_files
+                WHERE user_id = ?
+                ORDER BY id DESC
+                """
+            ),
+            (user_id,),
+        )
+        for r in _rows_to_dicts(cur, cur.fetchall()):
+            cat = r["category"]
+            ent = summary.setdefault(cat, {"count": 0, "size_bytes": 0, "files": [], "last_upload": None})
+            ent["count"] += 1
+            ent["size_bytes"] += int(r.get("size_bytes") or 0)
+            if len(ent["files"]) < 10:
+                ent["files"].append(r["stored_name"])
+            ts = r.get("created_at") or ""
+            if ts and (not ent["last_upload"] or ts > ent["last_upload"]):
+                ent["last_upload"] = ts
+
+        cur.execute(
+            _sql(
+                """
+                SELECT subdir, filename, received_at
+                FROM backup_json_records
+                WHERE user_id = ?
+                ORDER BY id DESC
+                """
+            ),
+            (user_id,),
+        )
+        for r in _rows_to_dicts(cur, cur.fetchall()):
+            cat = r["subdir"]
+            ent = summary.setdefault(cat, {"count": 0, "size_bytes": 0, "files": [], "last_upload": None})
+            ent["count"] += 1
+            if len(ent["files"]) < 10:
+                ent["files"].append(r["filename"])
+            ts = r.get("received_at") or ""
+            if ts and (not ent["last_upload"] or ts > ent["last_upload"]):
+                ent["last_upload"] = ts
+    return summary
 
 
 def save_all_users(users: dict[str, dict[str, Any]]) -> None:
