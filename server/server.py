@@ -2124,6 +2124,76 @@ def api_adb_restore_status():
     return jsonify(adb_restore.get_job_status(g.user["user_id"])), 200
 
 
+# ── Direct Phone / Browser Upload (No ADB Required) ──────────────────────────
+
+@app.route("/upload-direct", methods=["GET"])
+@require_login
+def direct_upload_page():
+    """Browser-based direct upload page — works on Render from any phone with no ADB."""
+    shell = _shell_context()
+    proto = request.headers.get("X-Forwarded-Proto", request.scheme)
+    host = request.headers.get("X-Forwarded-Host", request.host)
+    server_url = f"{proto}://{host}".rstrip("/")
+    categories = [
+        ("auto", "Auto-detect by file type"),
+        ("DCIM", "Camera / DCIM"),
+        ("Pictures", "Pictures"),
+        ("Screenshots", "Screenshots"),
+        ("Wallpapers", "Wallpapers"),
+        ("Movies", "Videos / Movies"),
+        ("Audio", "Audio / Recordings"),
+        ("Ringtones", "Ringtones"),
+        ("WhatsApp", "WhatsApp"),
+        ("Telegram", "Telegram"),
+        ("Downloads", "Downloads"),
+        ("Documents", "Documents"),
+        ("Archives", "Archives"),
+        ("Ebooks", "Ebooks"),
+        ("APKs", "APKs"),
+        ("contacts", "Contacts (.vcf)"),
+        ("Other", "Other"),
+    ]
+    json_categories = [
+        ("contacts", "Contacts"),
+        ("sms", "SMS Messages"),
+        ("mms", "MMS Messages"),
+        ("call_logs", "Call Logs"),
+        ("apps", "Installed Apps"),
+        ("device_info", "Device Info"),
+        ("alarms_clock", "Alarms & Clock"),
+        ("activity_logs", "Activity Logs"),
+    ]
+    return render_template_string(
+        DIRECT_UPLOAD_HTML,
+        nav="direct_upload",
+        server_url=server_url,
+        backup_token=g.user["backup_token"],
+        categories=categories,
+        json_categories=json_categories,
+        r2_enabled=r2_storage.is_enabled(),
+        r2_cloud_only=r2_storage.is_cloud_only(),
+        **shell,
+    )
+
+
+@app.route("/api/direct/upload", methods=["POST"])
+@require_login
+def api_direct_upload():
+    """Session-authenticated multipart upload from phone/browser straight to R2 + DB."""
+    if not _verify_same_origin():
+        return jsonify({"ok": False, "error": "Cross-site request blocked"}), 403
+    return upload.__wrapped__()
+
+
+@app.route("/api/direct/upload/json", methods=["POST"])
+@require_login
+def api_direct_upload_json():
+    """Session-authenticated JSON backup upload from phone/browser straight to R2 + DB."""
+    if not _verify_same_origin():
+        return jsonify({"ok": False, "error": "Cross-site request blocked"}), 403
+    return upload_json.__wrapped__()
+
+
 # ── ADB USB Backup Routes (for users without ESP32) ───────────────────────────
 
 @app.route("/adb", methods=["GET"])
@@ -2554,7 +2624,7 @@ def get_ngrok_url() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 _UI_HEAD = """<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -2877,6 +2947,53 @@ select.input{cursor:pointer}
 @media(max-width:1180px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.stats{grid-template-columns:1fr}}
 
+/* ── Global responsive & mobile hardening (desktop untouched) ───────────── */
+html,body{max-width:100%;overflow-x:hidden}
+.app-shell,.app-main,.app-content{min-width:0;max-width:100%}
+.app-content img,.app-content video,.app-content canvas{max-width:100%;height:auto}
+.app-content pre,.app-content code,.du-code{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-wrap,.tbl-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+@media(max-width:1024px){
+  .app-content{padding:20px 20px 44px}
+}
+@media(max-width:960px){
+  .app-sidebar{width:min(260px,84vw);left:calc(-1 * min(260px,84vw));z-index:50}
+  .app-sidebar.open{left:0;box-shadow:0 12px 40px rgba(0,0,0,0.45)}
+  .app-content{padding:16px 14px calc(36px + env(safe-area-inset-bottom))}
+  .topbar{padding:0 max(12px,env(safe-area-inset-right)) 0 max(12px,env(safe-area-inset-left));gap:8px}
+  .topbar-left,.topbar-right{min-width:0;gap:6px}
+  .topbar-right{overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .topbar-right::-webkit-scrollbar{display:none}
+}
+@media(max-width:768px){
+  .data-table{display:block;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .panel,.du-panel,.adb-panel,.rs-panel,.rc-panel{padding:14px}
+  .page-head{margin-bottom:16px;gap:10px}
+  .page-head h1{font-size:1.25rem}
+  .page-head p{font-size:.8rem}
+  .crumb span{display:none}
+  .crumb strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44vw;display:inline-block}
+  .btn{white-space:nowrap}
+}
+@media(max-width:640px){
+  input,select,textarea,.input,.du-input,.du-select,.du-textarea{font-size:16px}
+  .topbar-right .btn{padding:6px 10px;font-size:.76rem}
+  .topbar-right .btn svg{width:15px;height:15px}
+  .panel-head,.du-head,.adb-panel-head{gap:8px}
+  .stat{padding:14px}
+  .stat-val{font-size:1.35rem}
+  .preset-bar{display:flex;flex-wrap:wrap;gap:6px;width:100%}
+  .du-drop{padding:20px 12px}
+  .du-actions .btn{flex:1 1 auto;justify-content:center}
+  .modal,.rc-modal-box{max-width:calc(100vw - 20px);max-height:calc(100vh - 24px);overflow-y:auto}
+}
+@media(max-width:420px){
+  .app-content{padding:12px 10px calc(28px + env(safe-area-inset-bottom))}
+  .page-head h1{font-size:1.12rem}
+  .sync-pill{font-size:.7rem;padding:4px 8px}
+  .crumb strong{max-width:34vw}
+}
+
 """
 
 _UI_SCRIPT = """
@@ -2886,6 +3003,14 @@ function toggleAppSidebar(){
   if(s) s.classList.toggle('open');
   if(b) b.classList.toggle('open');
 }
+document.addEventListener('keydown', function(e){
+  if(e.key === 'Escape'){
+    var s = document.getElementById('appSidebar');
+    var b = document.getElementById('sbBackdrop');
+    if(s) s.classList.remove('open');
+    if(b) b.classList.remove('open');
+  }
+});
 function toggleTheme(){
   var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
   var next = cur === 'dark' ? 'light' : 'dark';
@@ -2933,6 +3058,9 @@ _APP_SIDEBAR = """
       <div class="sb-sec">Workspace</div>
       <a class="sb-link {{ 'active' if nav == 'overview' else '' }}" href="/">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg><span>Overview</span></span>
+      </a>
+      <a class="sb-link {{ 'active' if nav == 'direct_upload' else '' }}" href="/upload-direct">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg><span>Direct Upload</span></span>
       </a>
       <a class="sb-link {{ 'active' if nav == 'adb' else '' }}" href="/adb">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/><path d="M12 2v4"/><path d="M9 6h6"/></svg><span>ADB USB Backup</span></span>
@@ -6719,6 +6847,292 @@ setInterval(pollStatus, 1500);
 </html>"""
 
 
+
+
+DIRECT_UPLOAD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  """ + _UI_HEAD + """
+  <title>Direct Phone Upload · PixelVault</title>
+  <style>""" + _UI_CSS + """
+    .du-grid{display:grid;grid-template-columns:1.2fr .8fr;gap:16px;align-items:start}
+    @media(max-width:980px){.du-grid{grid-template-columns:1fr}}
+    .du-panel{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:16px}
+    .du-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+    .du-title{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px}
+    .du-sub{font-size:12px;color:var(--muted)}
+    .du-drop{border:1.5px dashed var(--border-strong, var(--border));border-radius:10px;padding:28px 18px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
+    .du-drop.drag{border-color:var(--fg);background:var(--surface-2, rgba(255,255,255,.04))}
+    .du-drop h3{font-size:14px;margin:8px 0 4px}
+    .du-drop p{font-size:12px;color:var(--muted);margin:0 0 14px}
+    .du-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+    @media(max-width:600px){.du-row{grid-template-columns:1fr}}
+    .du-label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-weight:500}
+    .du-input,.du-select,.du-textarea{width:100%;box-sizing:border-box;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-size:13px;font-family:inherit}
+    .du-textarea{min-height:110px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;resize:vertical}
+    .du-bar{height:8px;border-radius:99px;background:var(--border);overflow:hidden;margin:10px 0 6px}
+    .du-bar-fill{height:100%;width:0;background:var(--fg);transition:width .2s}
+    .du-log{max-height:240px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.6}
+    .du-ok{color:#10b981}.du-dup{color:#f59e0b}.du-err{color:#ef4444}
+    .du-code{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;overflow-x:auto;white-space:pre;margin:8px 0}
+    .du-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+  </style>
+</head>
+<body>
+<div class="app-shell">
+  """ + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Direct Phone Upload</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/adb"><span>ADB USB Backup</span></a>
+        <a class="btn btn-secondary" href="/viewer"><span>Open Explorer</span></a>
+      </div>
+    </header>
+
+    <main class="app-content">
+      <div class="page-head">
+        <div>
+          <h1>Direct Phone Upload</h1>
+          <p>Upload photos, videos, documents, audio, contacts, SMS, and call logs straight from your phone or browser — no ADB or USB cable required. Every file is SHA-256 verified and saved to your private cloud vault.</p>
+        </div>
+        <span class="sync-pill"><span class="pulse-dot"></span><span>{% if r2_enabled and r2_cloud_only %}Cloudflare R2 (Cloud-Only){% elif r2_enabled %}Cloudflare R2 Active{% else %}Direct HTTPS Mode{% endif %}</span></span>
+      </div>
+
+      <div class="du-grid">
+        <div>
+          <section class="du-panel">
+            <div class="du-head">
+              <div class="du-title">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+                <span>Upload Files &amp; Media</span>
+              </div>
+              <span class="du-sub">SHA-256 verified · Deduped</span>
+            </div>
+
+            <div class="du-row">
+              <div>
+                <label class="du-label" for="duCategory">Category</label>
+                <select id="duCategory" class="du-select">
+                  {% for val, lbl in categories %}
+                  <option value="{{ val }}">{{ lbl }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div>
+                <label class="du-label" for="duDevice">Device Label (optional)</label>
+                <input id="duDevice" class="du-input" type="text" placeholder="e.g. pixel_8_pro" autocomplete="off">
+              </div>
+            </div>
+
+            <div id="duDrop" class="du-drop">
+              <svg class="icon" style="width:28px;height:28px;opacity:.75" viewBox="0 0 24 24"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
+              <h3>Tap to choose files or drag &amp; drop here</h3>
+              <p>Photos, videos, audio, WhatsApp/Telegram media, PDFs, docs, archives, APKs, or .vcf contacts</p>
+              <div class="du-actions">
+                <button type="button" class="btn btn-primary" onclick="document.getElementById('duFileInput').click()">Select Files</button>
+                <button type="button" class="btn btn-secondary" onclick="document.getElementById('duFolderInput').click()">Select Folder</button>
+              </div>
+              <input id="duFileInput" type="file" multiple style="display:none">
+              <input id="duFolderInput" type="file" webkitdirectory directory multiple style="display:none">
+            </div>
+
+            <div class="du-bar"><div id="duBarFill" class="du-bar-fill"></div></div>
+            <div id="duProgressText" class="du-sub" style="margin-bottom:10px">Ready to upload</div>
+            <div id="duLog" class="du-log">No uploads yet in this session.</div>
+          </section>
+        </div>
+
+        <div>
+          <section class="du-panel">
+            <div class="du-head">
+              <div class="du-title">
+                <svg class="icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 9 0 0 0 18 0V5"/><path d="M3 12a9 9 0 0 0 18 0"/></svg>
+                <span>Structured Data (JSON)</span>
+              </div>
+              <span class="du-sub">Contacts, SMS, Calls</span>
+            </div>
+            <div class="du-row">
+              <div>
+                <label class="du-label" for="duJsonCat">Data Type</label>
+                <select id="duJsonCat" class="du-select">
+                  {% for val, lbl in json_categories %}
+                  <option value="{{ val }}">{{ lbl }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div>
+                <label class="du-label" for="duJsonFile">Or Load .json File</label>
+                <input id="duJsonFile" class="du-input" type="file" accept=".json,application/json">
+              </div>
+            </div>
+            <label class="du-label" for="duJsonBody">JSON Array / Object Payload</label>
+            <textarea id="duJsonBody" class="du-textarea" placeholder='[{"name":"Alice","number":"+15551234"}]'></textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px">
+              <span id="duJsonMsg" class="du-sub"></span>
+              <button type="button" class="btn btn-primary" onclick="uploadJsonPayload()">Upload Data</button>
+            </div>
+          </section>
+
+          <section class="du-panel">
+            <div class="du-head">
+              <div class="du-title">
+                <svg class="icon" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+                <span>Automated Phone Backup (Termux)</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyTermuxCmd()">Copy</button>
+            </div>
+            <p class="du-sub" style="margin:0 0 6px">Run directly on Android in Termux over Wi-Fi/4G — backs up all categories straight to this cloud server without ADB:</p>
+            <div id="duTermuxCmd" class="du-code">BACKUP_TOKEN="{{ backup_token }}" SERVER_URL="{{ server_url }}" bash &lt;(curl -fsSL "{{ server_url }}/payloads/backup.sh")</div>
+            <p class="du-sub" style="margin:8px 0 0">Have a USB cable plugged into a Mac/PC? You can still use <a href="/adb" style="text-decoration:underline">ADB USB Backup</a> locally.</p>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+const logEl = document.getElementById('duLog');
+const barEl = document.getElementById('duBarFill');
+const txtEl = document.getElementById('duProgressText');
+let firstLog = true;
+
+function addLog(cls, msg){
+  if (firstLog){ logEl.innerHTML = ''; firstLog = false; }
+  const div = document.createElement('div');
+  div.className = cls || '';
+  div.textContent = msg;
+  logEl.prepend(div);
+}
+
+function guessCategory(file){
+  const sel = document.getElementById('duCategory').value;
+  if (sel && sel !== 'auto') return sel;
+  const name = (file.name || '').toLowerCase();
+  const path = (file.webkitRelativePath || '').toLowerCase();
+  const type = (file.type || '').toLowerCase();
+  if (path.includes('whatsapp')) return 'WhatsApp';
+  if (path.includes('telegram')) return 'Telegram';
+  if (path.includes('screenshot') || name.includes('screenshot')) return 'Screenshots';
+  if (name.endsWith('.vcf')) return 'contacts';
+  if (name.endsWith('.apk') || name.endsWith('.xapk')) return 'APKs';
+  if (name.endsWith('.zip') || name.endsWith('.7z') || name.endsWith('.rar') || name.endsWith('.tar') || name.endsWith('.gz')) return 'Archives';
+  if (name.endsWith('.azw3') || name.endsWith('.fb2') || name.endsWith('.djvu')) return 'Ebooks';
+  if (type.startsWith('image/')) return path.includes('dcim') ? 'DCIM' : 'Pictures';
+  if (type.startsWith('video/')) return 'Movies';
+  if (type.startsWith('audio/')) return 'Audio';
+  if (name.endsWith('.pdf') || name.endsWith('.doc') || name.endsWith('.docx') || name.endsWith('.xls') || name.endsWith('.xlsx') || name.endsWith('.ppt') || name.endsWith('.pptx') || name.endsWith('.txt') || name.endsWith('.csv') || name.endsWith('.md')) return 'Documents';
+  return 'Other';
+}
+
+async function sha256Hex(file){
+  const buf = await file.arrayBuffer();
+  const hash = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2,'0')).join('');
+}
+
+async function uploadFiles(fileList){
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const deviceId = document.getElementById('duDevice').value.trim();
+  let ok = 0, dup = 0, fail = 0;
+
+  for (let i = 0; i < files.length; i++){
+    const f = files[i];
+    const cat = guessCategory(f);
+    txtEl.textContent = `Hashing & uploading ${i + 1} / ${files.length}: ${f.name}`;
+    try {
+      const sha = await sha256Hex(f);
+      const fd = new FormData();
+      fd.append('file', f, f.name);
+      fd.append('sha256', sha);
+      fd.append('category', cat);
+      fd.append('orig_size', String(f.size));
+      if (f.lastModified) fd.append('mtime', new Date(f.lastModified).toISOString());
+      if (f.webkitRelativePath) fd.append('orig_path', f.webkitRelativePath);
+      if (deviceId) fd.append('device_id', deviceId);
+
+      const res = await fetch('/api/direct/upload', { method: 'POST', body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok){
+        if (data.duplicate){
+          dup++;
+          addLog('du-dup', `[SKIP DUP] ${f.name} (${cat})`);
+        } else {
+          ok++;
+          addLog('du-ok', `[OK ${data.storage || 'saved'}] ${f.name} → ${data.category}/${data.saved}`);
+        }
+      } else {
+        fail++;
+        addLog('du-err', `[FAIL ${res.status}] ${f.name}: ${data.error || 'Upload error'}`);
+      }
+    } catch (err) {
+      fail++;
+      addLog('du-err', `[ERROR] ${f.name}: ${err.message || err}`);
+    }
+    barEl.style.width = `${Math.round(((i + 1) / files.length) * 100)}%`;
+  }
+  txtEl.textContent = `Done — ${ok} uploaded, ${dup} duplicates skipped, ${fail} failed.`;
+}
+
+document.getElementById('duFileInput').addEventListener('change', e => uploadFiles(e.target.files));
+document.getElementById('duFolderInput').addEventListener('change', e => uploadFiles(e.target.files));
+document.getElementById('duJsonFile').addEventListener('change', async e => {
+  const f = e.target.files && e.target.files[0];
+  if (f) document.getElementById('duJsonBody').value = await f.text();
+});
+
+const drop = document.getElementById('duDrop');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('drag'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
+
+async function uploadJsonPayload(){
+  const msgEl = document.getElementById('duJsonMsg');
+  const cat = document.getElementById('duJsonCat').value;
+  const raw = document.getElementById('duJsonBody').value.trim();
+  const deviceId = document.getElementById('duDevice').value.trim();
+  if (!raw){ msgEl.textContent = 'Paste JSON or select a file first.'; return; }
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch (err){ msgEl.textContent = 'Invalid JSON: ' + err.message; return; }
+
+  const payload = { category: cat, data: parsed, device: deviceId || 'browser_direct' };
+  if (deviceId) payload.device_id = deviceId;
+  msgEl.textContent = 'Uploading…';
+  try {
+    const res = await fetch('/api/direct/upload/json', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok){
+      msgEl.textContent = `Uploaded ${data.count} record(s) to ${data.storage || 'vault'}.`;
+      addLog('du-ok', `[JSON OK] ${cat} → ${data.saved} (${data.count} records)`);
+    } else {
+      msgEl.textContent = data.error || 'Upload failed.';
+      addLog('du-err', `[JSON FAIL] ${cat}: ${data.error || res.status}`);
+    }
+  } catch (err) {
+    msgEl.textContent = err.message || 'Network error.';
+  }
+}
+
+function copyTermuxCmd(){
+  const txt = document.getElementById('duTermuxCmd').textContent;
+  navigator.clipboard.writeText(txt).then(() => addLog('du-ok', '[COPIED] Termux backup command copied.'));
+}
+</script>
+</body>
+</html>"""
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
