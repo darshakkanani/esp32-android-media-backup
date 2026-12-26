@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
 """
-server.py — macOS Full-Backup Receiver
-=======================================
-Receives ALL backup data uploaded by Termux running on Android.
-The ESP32 (BLE HID keyboard) types the full backup shell script into Termux,
-which then curls every category to this server via ngrok HTTPS.
+server.py — PixelVault Backup Server
+====================================
+Receives and stores Android backup data directly via:
+  1. Direct Upload (/upload-direct, POST /api/direct/upload, POST /upload)
+  2. ADB Wired USB Backup (/adb)
 
-No ADB required — the phone pushes everything to us over HTTPS.
+All data is stored directly in PostgreSQL (DB_ONLY_STORAGE=true).
 
-HOW TO START (two Terminal tabs):
-  Tab 1:  ngrok http 8019
-  Tab 2:  cd server && python3 server.py
+Configuration (environment variables or server/.env):
+  DATABASE_URL     PostgreSQL connection string.
+  DB_ONLY_STORAGE  Store and fetch all backups purely in PostgreSQL (default: true).
+  UPLOAD_TOKEN     Optional legacy auth header value (X-Backup-Token).
 
-Configuration (environment variables or .env file):
-  UPLOAD_TOKEN   Required auth header value (X-Backup-Token).
-  BACKUP_DIR     Root directory for received files (default: ./Android_Full_Backup).
-
-API endpoints — UPLOAD (called from Termux/curl):
+API endpoints — UPLOAD:
   POST /upload                 Receive a media/document file (multipart)
   POST /upload/json            Receive contacts / SMS / call_logs / device_info (JSON body)
+  POST /api/direct/upload      Browser session multipart upload
+  POST /api/direct/upload/json Browser session JSON upload
 
 API endpoints — DASHBOARD:
   GET  /                       Full backup dashboard (HTML)
+  GET  /upload-direct          Direct browser/phone upload (HTML)
+  GET  /adb                    ADB wired USB backup (HTML)
   GET  /health                 Liveness probe
   GET  /files                  Media gallery (HTML)
   GET  /download/<id>          Download a stored file
   GET  /report                 Audit report (HTML in a browser, JSON otherwise)
   GET  /report?format=json     JSON acquisition report
-  GET  /payloads/<filename>    Serve shell scripts to Termux (no auth)
-  GET  /apk/<filename>         Serve APK files for Termux install
 """
 
 import io
@@ -101,8 +100,6 @@ if _DOTENV.exists():
 
 UPLOAD_TOKEN  = os.environ.get("UPLOAD_TOKEN", "")
 BACKUP_DIR    = Path(os.environ.get("BACKUP_DIR", str(_PROJECT_ROOT / "backups")))
-PAYLOAD_DIR   = _PROJECT_ROOT / "client"
-APK_DIR       = _PROJECT_ROOT / "client" / "apk"
 PORT          = int(os.environ.get("PORT", 8019))
 MAX_FILE_MB   = 500
 
@@ -171,8 +168,6 @@ _DB_ONLY_BOOT = os.environ.get("DB_ONLY_STORAGE", "").strip().lower() in ("1", "
 if not _DB_ONLY_BOOT:
     (BACKUP_DIR / "users").mkdir(parents=True, exist_ok=True)
     (BACKUP_DIR / "reports").mkdir(parents=True, exist_ok=True)
-PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
-APK_DIR.mkdir(parents=True, exist_ok=True)
 
 _REPORT_DIR   = BACKUP_DIR / "reports"
 _LOG_FILE     = _REPORT_DIR / "transfer.log"
@@ -356,10 +351,9 @@ def _load_activity_for(root: Path, limit: int = 25) -> list[dict]:
 @app.after_request
 def _no_cache_headers(response):
     """Prevent caching user-scoped responses and attach standard security headers."""
-    if not request.path.startswith("/payloads/") and not request.path.startswith("/apk/"):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -651,7 +645,7 @@ def require_login(fn):
 @require_token
 def upload():
     """
-    Receive ANY file from Termux (media, documents, APKs, audio …).
+    Receive ANY file upload (media, documents, APKs, audio …).
 
     multipart/form-data fields:
         file     : binary file data  (required)
@@ -1706,29 +1700,10 @@ def report():
     )
 
 
-@app.route("/payloads/<filename>", methods=["GET"])
-def serve_payload(filename):
-    safe = _safe_filename(filename)
-    if safe != filename:
-        abort(400)
-    log.info("Payload request: %s", filename)
-    return send_from_directory(str(PAYLOAD_DIR), filename, as_attachment=False)
-
-
-@app.route("/apk/<filename>", methods=["GET"])
-def serve_apk(filename):
-    safe = _safe_filename(filename)
-    if safe != filename:
-        abort(400)
-    if not (APK_DIR / safe).exists():
-        abort(404)
-    return send_from_directory(str(APK_DIR), filename, as_attachment=True)
-
-
 @app.route("/api/progress", methods=["POST"])
 @require_token
 def update_progress():
-    """Receive live backup progress updates from backup.sh."""
+    """Receive live backup progress updates."""
     body = request.get_json(silent=True, force=True) or {}
     if db.is_db_only():
         return jsonify({"ok": True}), 200
@@ -2320,7 +2295,7 @@ def api_direct_upload_json():
     return upload_json.__wrapped__()
 
 
-# ── ADB USB Backup Routes (for users without ESP32) ───────────────────────────
+# ── ADB USB Backup Routes ─────────────────────────────────────────────────────
 
 @app.route("/adb", methods=["GET"])
 @require_login
@@ -3629,11 +3604,11 @@ footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);displ
           <div class="panel-head" style="margin-bottom:6px">
             <div class="panel-title">
               <svg class="icon" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
-              <span>Endpoint Acquisition Command</span>
+              <span>Backup API Token</span>
             </div>
-            <span class="panel-sub">Termux / ESP32</span>
+            <span class="panel-sub">Direct Upload / ADB</span>
           </div>
-          <p style="font-size:.78rem;color:var(--text-secondary)">Run this in Termux, or flash the same URL and token to the ESP32 trigger. The token stays hidden until you reveal it.</p>
+          <p style="font-size:.78rem;color:var(--text-secondary)">Use <a href="/upload-direct" style="text-decoration:underline">Direct Upload</a> or <a href="/adb" style="text-decoration:underline">ADB USB Backup</a>, or send this token in the <code>X-Backup-Token</code> header when calling <code>/upload</code> or <code>/upload/json</code>. The token stays hidden until you reveal it.</p>
           <div class="cmd-row">
             <code id="cmd" class="cmd-box"></code>
             <button type="button" class="btn btn-secondary" id="revealBtn" onclick="toggleToken()">
@@ -3838,7 +3813,7 @@ var BACKUP_TOKEN = {{ backup_token|tojson }};
 var tokenVisible = false;
 function commandText(reveal){
   var token = reveal ? BACKUP_TOKEN : '••••••••••••';
-  return 'SERVER_URL="' + SERVER_URL + '" BACKUP_TOKEN="' + token + '" bash <(curl -fsSL -H "ngrok-skip-browser-warning: true" "' + SERVER_URL + '/payloads/backup.sh") --menu';
+  return 'X-Backup-Token: ' + token + '  (POST ' + SERVER_URL + '/upload)';
 }
 function paintCmd(){
   var el = document.getElementById('cmd');
@@ -4814,7 +4789,7 @@ ANALYTICS_HTML = """<!DOCTYPE html>
 
       <div id="anEmpty" class="panel" style="display:none">
         <div class="empty-box"><strong>No SMS or call logs in your vault yet</strong>
-          Run an <a href="/adb" style="text-decoration:underline">ADB USB backup</a> with <em>SMS</em> and <em>Call Logs</em> selected, or run the Termux client with <code>--sms --call-logs</code>.</div>
+          Run an <a href="/adb" style="text-decoration:underline">ADB USB backup</a> with <em>SMS</em> and <em>Call Logs</em> selected, or upload JSON data on <a href="/upload-direct" style="text-decoration:underline">Direct Upload</a>.</div>
       </div>
 
       <div id="anBody" style="display:none">
@@ -6093,7 +6068,7 @@ ADB_HTML = """<!DOCTYPE html>
       <div class="page-head">
         <div>
           <h1>ADB Wired USB Backup</h1>
-          <p>Direct USB acquisition for all {{ total_cats }} categories — ideal when no ESP32 BLE trigger is available. Files verify with SHA-256 and sync directly to your vault.</p>
+          <p>Direct USB acquisition for all {{ total_cats }} categories. Files verify with SHA-256 and sync directly to your PostgreSQL vault.</p>
         </div>
         <span class="sync-pill"><span class="pulse-dot"></span><span>Direct USB Mode</span></span>
       </div>
@@ -7110,14 +7085,12 @@ DIRECT_UPLOAD_HTML = """<!DOCTYPE html>
           <section class="du-panel">
             <div class="du-head">
               <div class="du-title">
-                <svg class="icon" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
-                <span>Automated Phone Backup (Termux)</span>
+                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/><path d="M12 2v4"/><path d="M9 6h6"/></svg>
+                <span>Need Full Wired USB Backup?</span>
               </div>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="copyTermuxCmd()">Copy</button>
             </div>
-            <p class="du-sub" style="margin:0 0 6px">Run directly on Android in Termux over Wi-Fi/4G — backs up all categories straight to this cloud server without ADB:</p>
-            <div id="duTermuxCmd" class="du-code">BACKUP_TOKEN="{{ backup_token }}" SERVER_URL="{{ server_url }}" bash &lt;(curl -fsSL "{{ server_url }}/payloads/backup.sh")</div>
-            <p class="du-sub" style="margin:8px 0 0">Have a USB cable plugged into a Mac/PC? You can still use <a href="/adb" style="text-decoration:underline">ADB USB Backup</a> locally.</p>
+            <p class="du-sub" style="margin:0 0 10px">Connect your Android phone via USB and use <a href="/adb" style="text-decoration:underline">ADB USB Backup</a> to acquire all categories directly into PostgreSQL.</p>
+            <a class="btn btn-secondary" href="/adb"><span>Open ADB USB Backup</span></a>
           </section>
         </div>
       </div>
@@ -7254,10 +7227,6 @@ async function uploadJsonPayload(){
   }
 }
 
-function copyTermuxCmd(){
-  const txt = document.getElementById('duTermuxCmd').textContent;
-  navigator.clipboard.writeText(txt).then(() => addLog('du-ok', '[COPIED] Termux backup command copied.'));
-}
 </script>
 </body>
 </html>"""
