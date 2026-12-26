@@ -27,8 +27,7 @@ source .venv/bin/activate
 
 # ── Dependencies ──────────────────────────────────────────────────────────────
 echo "[start.sh] Installing dependencies..."
-pip install -q --upgrade pip
-pip install -q -r requirements.txt
+pip3 install -q -r requirements.txt --break-system-packages
 
 # ── Load .env if present ──────────────────────────────────────────────────────
 if [ -f ".env" ]; then

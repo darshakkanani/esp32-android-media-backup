@@ -43,8 +43,9 @@
 #include <BleKeyboard.h>
 #include <Arduino.h>
 
-// ── Production GoDaddy Domain (permanent HTTPS URL) ──────────────────────────
-#define WAN_SERVER_URL "https://afforise.com"
+// ── Server URL — update after every ngrok restart ────────────────────────────
+#define WAN_SERVER_URL \
+  "https://7f9e-2402-3a80-465b-e02d-ede4-3578-1d59-2429.ngrok-free.app"
 
 // Personal backup token from your account dashboard (required for multi-user auth).
 #define BACKUP_TOKEN "dj2mUkWjHtX_vndzGHoTVUcHvx6LW9VP"

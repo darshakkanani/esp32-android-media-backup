@@ -44,6 +44,7 @@ import logging
 import secrets
 import zipfile
 import threading
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -71,15 +72,16 @@ except ImportError:
 
 import adb_backup
 import adb_restore
+import forensics
+import adb_recover
 
 from flask import (
-    Flask, request, jsonify, g, session,
+    Flask, Response, request, jsonify, g, session,
     redirect, url_for,
     send_from_directory, send_file,
     render_template_string, abort
 )
 from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.middleware.proxy_fix import ProxyFix
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
@@ -97,9 +99,9 @@ if _DOTENV.exists():
 
 UPLOAD_TOKEN  = os.environ.get("UPLOAD_TOKEN", "")
 BACKUP_DIR    = Path(os.environ.get("BACKUP_DIR", str(_PROJECT_ROOT / "backups")))
-PAYLOAD_DIR   = _PROJECT_ROOT / "esp32" / "client"
-APK_DIR       = _PROJECT_ROOT / "esp32" / "client" / "apk"
-PORT          = int(os.environ.get("PORT", "8019"))
+PAYLOAD_DIR   = _PROJECT_ROOT / "client"
+APK_DIR       = _PROJECT_ROOT / "client" / "apk"
+PORT          = 8019
 MAX_FILE_MB   = 500
 
 # ── Category directories ───────────────────────────────────────────────────────
@@ -187,11 +189,9 @@ log = logging.getLogger("server")
 # ── Flask app ──────────────────────────────────────────────────────────────────
 
 app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.config["MAX_CONTENT_LENGTH"] = (MAX_FILE_MB + 10) * 1024 * 1024
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "0").lower() in ("1", "true", "yes")
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
 
 _SECRET_FILE = _BASE_DIR / ".secret_key"
@@ -221,6 +221,10 @@ def _save_users(users: dict) -> None:
     with _USERS_LOCK:
         tmp = USERS_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(users, indent=2), encoding="utf-8")
+        try:
+            os.chmod(str(tmp), 0o600)
+        except OSError:
+            pass
         os.replace(str(tmp), str(USERS_FILE))
 
 def _find_user_by_token(token: str):
@@ -238,7 +242,13 @@ def _user_root(user_id: str) -> Path:
     users_base = (BACKUP_DIR / "users").resolve()
     root = (users_base / user_id).resolve()
     root.relative_to(users_base)
-    (root / "reports").mkdir(parents=True, exist_ok=True)
+    subdirs = set(FILE_CATEGORY_DIRS.values()) | set(JSON_CATEGORY_DIRS.values()) | {
+        "reports",
+        "recovery/photos",
+        "recovery/videos",
+    }
+    for sub in subdirs:
+        (root / sub).mkdir(parents=True, exist_ok=True)
     return root
 
 def _append_activity_for(root: Path, user_id: str, username: str, action: str, detail: str = "") -> None:
@@ -486,10 +496,28 @@ def upload():
     if ext not in ALLOWED_EXTS:
         return jsonify({"ok": False, "error": f"Unsupported extension: {ext}"}), 415
 
-    # Duplicate check (skip if same SHA already received for this user)
-    user_sha_index = _load_manifest_for(g.backup_root)
+    # Optional multi-device routing (X-Device-Id header or device_id form field)
+    raw_device_id = (request.form.get("device_id") or request.headers.get("X-Device-Id") or "").strip()
+    device_id = "default"
+    target_root = g.backup_root
+    if raw_device_id and raw_device_id.lower() not in ("default", "primary"):
+        try:
+            prof = forensics.register_device(
+                g.backup_root,
+                raw_device_id,
+                label=request.form.get("device_label", ""),
+                model=request.form.get("device_model", ""),
+                android_version=request.form.get("android_version", ""),
+            )
+            device_id = prof["device_id"]
+            target_root = forensics.resolve_device_root(g.backup_root, device_id)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    # Duplicate check (skip if same SHA already received for this user/device)
+    user_sha_index = _load_manifest_for(target_root)
     if client_sha in user_sha_index:
-        return jsonify({"ok": True, "duplicate": True,
+        return jsonify({"ok": True, "duplicate": True, "device_id": device_id,
                         "saved": user_sha_index[client_sha]}), 200
 
     raw_category = request.form.get("category", "Other")
@@ -498,7 +526,7 @@ def upload():
     ts           = datetime.now().strftime("%Y%m%d_%H%M%S")
     uid          = uuid.uuid4().hex[:8]
     stored_name  = f"{ts}_{uid}_{safe_name}"
-    dest_path    = g.backup_root / subdir / stored_name
+    dest_path    = target_root / subdir / stored_name
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     f.save(str(dest_path))
@@ -515,8 +543,8 @@ def upload():
                   f.filename, client_sha, server_sha)
         return jsonify({"ok": False, "error": "SHA-256 mismatch"}), 422
 
-    _append_manifest_for(g.backup_root, server_sha, f"{subdir}/{stored_name}")
-    _append_csv_for(g.backup_root, {
+    _append_manifest_for(target_root, server_sha, f"{subdir}/{stored_name}")
+    _append_csv_for(target_root, {
         "timestamp":     ts,
         "original_name": safe_name,
         "saved_name":    stored_name,
@@ -527,18 +555,28 @@ def upload():
         "client_mtime":  request.form.get("mtime", ""),
         "orig_path":     request.form.get("orig_path", ""),
     })
+    version = forensics.record_incremental_upload(
+        target_root,
+        orig_path=request.form.get("orig_path", "") or safe_name,
+        stored_rel=f"{subdir}/{stored_name}",
+        category=subdir,
+        size_bytes=size_bytes,
+        sha256=server_sha,
+        mtime=request.form.get("mtime", ""),
+        device_id=device_id,
+    )
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
         g.user["username"],
         "upload_file",
-        f"{subdir}/{stored_name} ({size_bytes // 1024} KB)",
+        f"[{device_id}] {subdir}/{stored_name} v{version} ({size_bytes // 1024} KB)",
     )
     _refresh_global_report()
 
-    log.info("[%s] FILE  %-16s → %-26s (%d KB)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024)
-    return jsonify({"ok": True, "saved": stored_name,
-                    "category": subdir, "sha256": server_sha}), 200
+    log.info("[%s] FILE  %-16s → %-26s (%d KB, dev=%s, v%d)", g.user["username"], safe_name[:16], f"{subdir}/", size_bytes // 1024, device_id, version)
+    return jsonify({"ok": True, "saved": stored_name, "device_id": device_id,
+                    "version": version, "category": subdir, "sha256": server_sha}), 200
 
 
 def _clean_contacts(data: list) -> list:
@@ -731,6 +769,59 @@ def signup():
 def logout():
     session.clear()
     return redirect(url_for("login"))
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def api_auth_login():
+    body = request.get_json(silent=True, force=True) or {}
+    uname = (body.get("username") or "").strip().lower()
+    pw    = body.get("password") or ""
+    users = _load_users()
+    user  = users.get(uname)
+    if not user or not check_password_hash(user["password_hash"], pw):
+        return jsonify({"ok": False, "error": "Invalid username or password."}), 401
+    session.clear()
+    session.permanent = True
+    session["username"] = uname
+    session["user_id"]  = user["user_id"]
+    root = _user_root(user["user_id"])
+    _append_activity_for(root, user["user_id"], uname, "login", "Signed in via React web app")
+    return jsonify({"ok": True, "username": uname, "user_id": user["user_id"]}), 200
+
+
+@app.route("/api/auth/signup", methods=["POST"])
+def api_auth_signup():
+    body = request.get_json(silent=True, force=True) or {}
+    uname = (body.get("username") or "").strip().lower()
+    pw    = body.get("password") or ""
+    if not re.fullmatch(r"[a-z0-9_-]{3,32}", uname):
+        return jsonify({"ok": False, "error": "Username must be 3-32 chars (a-z, 0-9, _, -)."}), 400
+    if len(pw) < 6:
+        return jsonify({"ok": False, "error": "Password must be at least 6 characters."}), 400
+    users = _load_users()
+    if uname in users:
+        return jsonify({"ok": False, "error": "Username already exists."}), 409
+    uid = "u_" + secrets.token_hex(6)
+    users[uname] = {
+        "user_id":       uid,
+        "password_hash": generate_password_hash(pw),
+        "backup_token":  secrets.token_urlsafe(24),
+        "created_at":    datetime.utcnow().isoformat() + "Z",
+    }
+    _save_users(users)
+    root = _user_root(uid)
+    _append_activity_for(root, uid, uname, "signup", "Provisioned isolated vault via React web app")
+    session.clear()
+    session.permanent = True
+    session["username"] = uname
+    session["user_id"]  = uid
+    return jsonify({"ok": True, "username": uname, "user_id": uid}), 201
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def api_auth_logout():
+    session.clear()
+    return jsonify({"ok": True}), 200
 
 
 @app.route("/account/rotate-token", methods=["POST"])
@@ -989,7 +1080,8 @@ def download_file(file_id):
         candidate.resolve().relative_to(g.backup_root.resolve())
     except ValueError:
         abort(403)
-    return send_from_directory(str(candidate.parent), candidate.name, as_attachment=True)
+    inline = bool(request.args.get("inline")) and candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+    return send_from_directory(str(candidate.parent), candidate.name, as_attachment=not inline)
 
 
 def _build_report() -> dict:
@@ -1106,21 +1198,11 @@ def report_pdf():
         return jsonify({"ok": False, "error": "reportlab not installed on server"}), 500
 
     rep = _build_report()
+    f_rep = forensics.build_forensic_report_data(g.backup_root, rep, _load_activity_for(g.backup_root, limit=200))
     manifest_idx = _load_manifest_for(g.backup_root)
-
-    # Latest device_info summary
-    dev_summary = {}
-    dev_dir = g.backup_root / "device_info"
-    if dev_dir.exists():
-        dev_files = sorted(dev_dir.glob("device_info_*.json"), reverse=True)
-        if dev_files:
-            try:
-                d = json.loads(dev_files[0].read_text(encoding="utf-8"))
-                rows = d.get("data") or []
-                if rows and isinstance(rows[0], dict):
-                    dev_summary = rows[0]
-            except Exception:
-                pass
+    dev_summary = f_rep["device"]
+    acq_win = f_rep["acquisition_window"]
+    integ = f_rep["integrity"]
 
     manifest_path = g.backup_root / "reports" / "sha256_manifest.txt"
     manifest_sig = hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.exists() else hashlib.sha256(b"empty").hexdigest()
@@ -1129,7 +1211,7 @@ def report_pdf():
     doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=36)
     styles = getSampleStyleSheet()
     story = [
-        Paragraph("<b>PixelVault — Forensic Acquisition Report</b>", styles["Title"]),
+        Paragraph("<b>PixelVault — Automated Forensic Acquisition Report</b>", styles["Title"]),
         Spacer(1, 6),
         Paragraph(f"Generated: {rep['generated']} &nbsp;|&nbsp; Operator: <b>{rep['user']}</b> ({rep['user_id']})", styles["Normal"]),
         Spacer(1, 12),
@@ -1139,11 +1221,13 @@ def report_pdf():
         ["Field", "Value"],
         ["Operator / Account", f"{rep['user']} ({rep['user_id']})"],
         ["Device Model", f"{dev_summary.get('manufacturer', '')} {dev_summary.get('model', 'Unknown')}".strip()],
-        ["Android / API", f"{dev_summary.get('android_version', dev_summary.get('android', 'N/A'))} (API {dev_summary.get('api_level', 'N/A')})"],
-        ["Build Fingerprint", str(dev_summary.get("fingerprint", "N/A"))[:72]],
-        ["Total Files", str(rep["totals"]["files"])],
-        ["Total Size", f"{rep['totals']['size_mb']} MB"],
-        ["Verified SHA-256 Hashes", str(rep["totals"]["known_hashes"])],
+        ["Device Serial / Hardware", f"{dev_summary.get('serial', 'N/A')} / {dev_summary.get('hardware', 'N/A')}"],
+        ["Android / API / Patch", f"{dev_summary.get('android_version', 'N/A')} (API {dev_summary.get('api_level', 'N/A')}) · Patch {dev_summary.get('security_patch', 'N/A')}"],
+        ["Build ID / Fingerprint", f"{dev_summary.get('build_id', 'N/A')} · {str(dev_summary.get('fingerprint', 'N/A'))[:52]}"],
+        ["Acquisition Start → End", f"{acq_win.get('start', 'N/A')}  →  {acq_win.get('end', 'N/A')}"],
+        ["Total Files / Size", f"{rep['totals']['files']} files ({rep['totals']['size_mb']} MB)"],
+        ["Hash Verification", f"Intact: {integ.get('intact', 0)} · Tampered: {integ.get('tampered', 0)} · Missing: {integ.get('missing', 0)} · Untracked: {integ.get('untracked', 0)}"],
+        ["Failed / Skipped Items", f"Failed: {len(f_rep.get('failed_items', []))} · Skipped: {len(f_rep.get('skipped_items', []))} · Versioned Files: {f_rep.get('versions_tracked', 0)}"],
         ["Manifest Integrity SHA-256", manifest_sig],
     ]
     t_meta = Table(meta_rows, colWidths=[170, 370])
@@ -1283,6 +1367,21 @@ def _extract_exif_meta(p: Path) -> dict:
     return info
 
 
+_EXIF_CACHE: dict[tuple, dict] = {}
+
+
+def _exif_meta_cached(p: Path) -> dict:
+    """EXIF extraction is slow on large photos — memoise per (path, mtime, size)."""
+    st = p.stat()
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    hit = _EXIF_CACHE.get(key)
+    if hit is None:
+        if len(_EXIF_CACHE) > 4000:
+            _EXIF_CACHE.clear()
+        hit = _EXIF_CACHE[key] = _extract_exif_meta(p)
+    return dict(hit)
+
+
 @app.route("/api/exif", methods=["GET"])
 @require_login
 def api_exif():
@@ -1299,19 +1398,53 @@ def api_exif():
         for p in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
             if not p.is_file() or p.suffix.lower() not in img_exts:
                 continue
-            exif_meta = _extract_exif_meta(p)
+            exif_meta = _exif_meta_cached(p)
+            rel = urllib.parse.quote(f"{sub}/{p.name}")
             items.append({
                 "category": sub,
                 "name": p.name,
-                "url": f"/download/{sub}/{p.name}",
+                "url": f"/download/{rel}?inline=1",
+                "thumb": f"/api/exif/thumb/{rel}",
                 **exif_meta,
             })
             if len(items) >= 400:
                 break
         if len(items) >= 400:
             break
-    items.sort(key=lambda x: (x["lat"] is None, x["taken_at"]), reverse=False)
+    items.sort(key=lambda x: x["taken_at"], reverse=True)
+    items.sort(key=lambda x: x["lat"] is None)
     return jsonify({"items": items, "with_gps": sum(1 for i in items if i["lat"] is not None)}), 200
+
+
+@app.route("/api/exif/thumb/<path:rel>", methods=["GET"])
+@require_login
+def api_exif_thumb(rel: str):
+    """Small cached JPEG preview so the map page does not pull full-size originals."""
+    if ".." in rel or rel.startswith("/"):
+        abort(400)
+    src = (g.backup_root / rel).resolve()
+    try:
+        src.relative_to(g.backup_root.resolve())
+    except ValueError:
+        abort(403)
+    if not src.is_file():
+        abort(404)
+    st = src.stat()
+    tdir = g.backup_root / "reports" / "exif_thumbs"
+    dest = tdir / (hashlib.sha1(f"{rel}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest() + ".jpg")
+    if not dest.exists():
+        try:
+            from PIL import ImageOps
+            tdir.mkdir(parents=True, exist_ok=True)
+            with Image.open(src) as im:
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((480, 480))
+                im.convert("RGB").save(dest, "JPEG", quality=78)
+        except Exception:
+            return send_file(src)
+    resp = send_file(dest, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 @app.route("/map", methods=["GET"])
@@ -1396,7 +1529,7 @@ def api_analytics():
         "calls_count": len(calls_out),
         "total_call_seconds": sum(c["duration"] for c in calls_out),
         "top_contacts": top_contacts,
-        "records": (sms_out + calls_out)[:1500],
+        "records": sorted(sms_out + calls_out, key=lambda r: r["date"], reverse=True)[:5000],
     }), 200
 
 
@@ -1407,59 +1540,39 @@ def analytics_page():
     return render_template_string(ANALYTICS_HTML, nav="analytics", **shell)
 
 
-def _carve_raw_bytes(data: bytes, root: Path) -> list[dict]:
-    """Carve JPEG, PNG, and MP4 signatures from a raw binary image/dump."""
+def _carve_raw_stream(chunks, root: Path, max_items: int = 250) -> dict:
+    """Carve structurally valid JPEG/PNG files from a raw byte stream (bounded memory)."""
     carved: list[dict] = []
+    duplicates = 0
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     existing = _load_manifest_for(root)
 
-    def _save_carved(blob: bytes, ext: str, subdir: str):
-        if len(blob) < 1024 or len(blob) > 50 * 1024 * 1024:
-            return
+    def _emit(ext: str, blob: bytes, offset: int) -> None:
+        nonlocal duplicates
         sha = hashlib.sha256(blob).hexdigest()
         if sha in existing:
+            duplicates += 1
             return
-        existing[sha] = f"{subdir}/carved_{ts}_{len(carved)+1}.{ext}"
+        subdir = "recovery/photos"
         fname = f"carved_{ts}_{uuid.uuid4().hex[:6]}.{ext}"
         dest = root / subdir / fname
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(blob)
+        existing[sha] = f"{subdir}/{fname}"
         _append_manifest_for(root, sha, f"{subdir}/{fname}")
         _append_csv_for(root, {
             "timestamp": ts, "original_name": fname, "saved_name": fname,
             "category": subdir, "size_bytes": len(blob), "orig_size": len(blob),
-            "sha256": sha, "client_mtime": "", "orig_path": "raw_carve",
+            "sha256": sha, "client_mtime": "", "orig_path": f"raw_carve@0x{offset:x}",
         })
-        carved.append({"name": fname, "category": subdir, "size_kb": round(len(blob) / 1024, 1), "sha256": sha})
+        carved.append({
+            "name": fname, "category": subdir, "type": ext, "size_kb": round(len(blob) / 1024, 1),
+            "sha256": sha, "offset": offset,
+            "url": f"/download/{urllib.parse.quote(subdir + '/' + fname)}?inline=1",
+        })
 
-    # JPEG carving (FF D8 FF ... FF D9)
-    pos = 0
-    while len(carved) < 200:
-        start = data.find(b"\xff\xd8\xff", pos)
-        if start == -1:
-            break
-        end = data.find(b"\xff\xd9", start + 3)
-        if end == -1 or (end - start) > 20 * 1024 * 1024:
-            pos = start + 3
-            continue
-        _save_carved(data[start:end + 2], "jpg", "recovery/photos")
-        pos = end + 2
-
-    # PNG carving (89 50 4E 47 0D 0A 1A 0A ... IEND AE 42 60 82)
-    pos = 0
-    png_end_sig = b"IEND\xaeB`\x82"
-    while len(carved) < 250:
-        start = data.find(b"\x89PNG\r\n\x1a\n", pos)
-        if start == -1:
-            break
-        end = data.find(png_end_sig, start + 8)
-        if end == -1 or (end - start) > 20 * 1024 * 1024:
-            pos = start + 8
-            continue
-        _save_carved(data[start:end + len(png_end_sig)], "png", "recovery/photos")
-        pos = end + len(png_end_sig)
-
-    return carved
+    found = adb_recover.carve_stream(chunks, _emit, min_size=1024, max_items=max_items)
+    return {"carved": carved, "duplicates": duplicates, "limit_reached": found >= max_items}
 
 
 @app.route("/carve", methods=["GET"])
@@ -1473,13 +1586,32 @@ def carve_page():
 @require_login
 def api_carve():
     """Carve JPEG/PNG photos from an uploaded raw SD/storage dump (.img/.raw/.dd/.bin)."""
-    if "file" not in request.files:
+    f = request.files.get("file")
+    if f is None or not f.filename:
         return jsonify({"ok": False, "error": "Missing raw image file"}), 400
-    f = request.files["file"]
-    raw = f.read(150 * 1024 * 1024)
-    carved = _carve_raw_bytes(raw, g.backup_root)
-    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "raw_carve", f"{len(carved)} carved from {f.filename}")
-    return jsonify({"ok": True, "count": len(carved), "carved": carved}), 200
+    scanned = [0]
+
+    def _chunks():
+        while True:
+            b = f.stream.read(4 * 1024 * 1024)
+            if not b:
+                break
+            scanned[0] += len(b)
+            yield b
+
+    res = _carve_raw_stream(_chunks(), g.backup_root)
+    _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "raw_carve",
+                         f"{len(res['carved'])} carved from {f.filename}")
+    return jsonify({
+        "ok": True, "count": len(res["carved"]), "carved": res["carved"],
+        "duplicates": res["duplicates"], "limit_reached": res["limit_reached"],
+        "scanned_mb": round(scanned[0] / 1048576, 1), "filename": f.filename,
+    }), 200
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    return jsonify({"ok": False, "error": f"File too large — maximum upload is {MAX_FILE_MB} MB."}), 413
 
 
 @app.route("/restore", methods=["GET"])
@@ -1601,6 +1733,276 @@ def api_adb_stop():
 @require_login
 def api_adb_status():
     return jsonify(adb_backup.get_job_status(g.user["user_id"])), 200
+
+
+_RECOVER_CALLBACKS = {
+    "load_manifest": _load_manifest_for,
+    "append_manifest": _append_manifest_for,
+    "append_csv": _append_csv_for,
+    "append_activity": _append_activity_for,
+}
+
+
+@app.route("/recover", methods=["GET"])
+@require_login
+def recover_page():
+    """Deep Recovery — Recuva-style scan for deleted media on a USB-connected Android phone."""
+    return render_template_string(RECOVER_HTML, nav="recover", **_shell_context())
+
+
+@app.route("/api/recover/scan", methods=["POST"])
+@require_login
+def api_recover_scan():
+    body = request.get_json(silent=True) or {}
+    try:
+        raw_gb = max(0, min(int(body.get("raw_gb") or 0), 64))
+    except (TypeError, ValueError):
+        raw_gb = 0
+    ok, msg = adb_recover.start_scan(
+        user_id=g.user["user_id"],
+        username=g.user["username"],
+        backup_root=g.backup_root,
+        serial=str(body.get("serial") or ""),
+        mode=str(body.get("mode") or "quick"),
+        raw_gb=raw_gb,
+        callbacks=_RECOVER_CALLBACKS,
+    )
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
+
+
+@app.route("/api/recover/stop", methods=["POST"])
+@require_login
+def api_recover_stop():
+    stopped = adb_recover.stop_scan(g.user["user_id"])
+    return jsonify({"ok": stopped, "message": "Stopping scan…" if stopped else "No active scan."}), 200
+
+
+@app.route("/api/recover/status", methods=["GET"])
+@require_login
+def api_recover_status():
+    return jsonify(adb_recover.get_scan_status(g.user["user_id"])), 200
+
+
+@app.route("/api/recover/results", methods=["GET"])
+@require_login
+def api_recover_results():
+    return jsonify(adb_recover.load_results(g.backup_root)), 200
+
+
+@app.route("/api/recover/file/<item_id>", methods=["GET"])
+@require_login
+def api_recover_file(item_id: str):
+    if request.args.get("thumb"):
+        tp = adb_recover.thumb_path(g.backup_root, item_id)
+        if tp:
+            return send_file(tp, mimetype="image/jpeg")
+    p = adb_recover.staged_path(g.backup_root, item_id)
+    if not p:
+        abort(404)
+    return send_file(p, as_attachment=bool(request.args.get("dl")), download_name=p.name)
+
+
+@app.route("/api/recover/save", methods=["POST"])
+@require_login
+def api_recover_save():
+    body = request.get_json(silent=True) or {}
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return jsonify({"ok": False, "error": "ids must be a list of strings"}), 400
+    result = adb_recover.recover_items(
+        user_id=g.user["user_id"],
+        username=g.user["username"],
+        root=g.backup_root,
+        item_ids=ids,
+        callbacks=_RECOVER_CALLBACKS,
+    )
+    return jsonify(result), (200 if result.get("ok") else 409)
+
+
+@app.route("/api/recover/clear", methods=["POST"])
+@require_login
+def api_recover_clear():
+    ok = adb_recover.clear_scan(g.user["user_id"], g.backup_root)
+    return jsonify({"ok": ok, "message": "Scan results discarded." if ok else "A scan is still running — stop it first."}), (200 if ok else 409)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# INCREMENTAL BACKUP, INTEGRITY, FORENSIC REPORT & MULTI-DEVICE ENDPOINTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/forensics", methods=["GET"])
+@require_login
+def forensics_page():
+    shell = _shell_context()
+    return render_template_string(FORENSICS_HTML, nav="forensics", **shell)
+
+
+@app.route("/api/backup/check-incremental", methods=["POST"])
+@require_token
+def api_check_incremental():
+    body = request.get_json(silent=True, force=True) or {}
+    did = (body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip()
+    try:
+        troot = forensics.resolve_device_root(g.backup_root, did)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    res = forensics.check_incremental_file(
+        troot,
+        orig_path=str(body.get("orig_path", "")),
+        size_bytes=int(body["size_bytes"]) if body.get("size_bytes") is not None else None,
+        mtime=str(body.get("mtime", "")),
+        sha256=str(body.get("sha256", "")).strip().lower(),
+    )
+    return jsonify({"ok": True, "device_id": did, **res}), 200
+
+
+@app.route("/api/backup/checkpoint", methods=["GET"])
+@require_login
+def api_get_checkpoint():
+    did = request.args.get("device_id", "default").strip()
+    try:
+        troot = forensics.resolve_device_root(g.backup_root, did)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    state = forensics.load_backup_state(troot)
+    return jsonify({"ok": True, "device_id": did, "tracked_files": len(state.get("files", {})), "checkpoint": state.get("checkpoint", {})}), 200
+
+
+@app.route("/api/backup/checkpoint", methods=["POST"])
+@require_token
+def api_update_checkpoint():
+    body = request.get_json(silent=True, force=True) or {}
+    did = (body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip()
+    try:
+        troot = forensics.resolve_device_root(g.backup_root, did)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    cp = forensics.update_checkpoint(
+        troot,
+        session_id=str(body.get("session_id", "")),
+        status=str(body.get("status", "running")),
+        device_id=did,
+        completed_paths=body.get("completed_paths"),
+        pending_paths=body.get("pending_paths"),
+        failed_items=body.get("failed_items"),
+        skipped_items=body.get("skipped_items"),
+    )
+    return jsonify({"ok": True, "checkpoint": cp}), 200
+
+
+@app.route("/api/backup/versions", methods=["GET"])
+@require_login
+def api_backup_versions():
+    did = request.args.get("device_id", "default").strip()
+    try:
+        troot = forensics.resolve_device_root(g.backup_root, did)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "device_id": did, "versions": forensics.get_versions_summary(troot)}), 200
+
+
+@app.route("/api/integrity/verify", methods=["POST"])
+@require_login
+def api_integrity_verify():
+    body = request.get_json(silent=True, force=True) or {}
+    did = (body.get("device_id") or "default").strip()
+    try:
+        troot = forensics.resolve_device_root(g.backup_root, did)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    report = forensics.verify_integrity(troot)
+    _append_activity_for(
+        g.backup_root, g.user["user_id"], g.user["username"], "integrity_verify",
+        f"[{did}] intact={report['summary']['intact']} tampered={report['summary']['tampered']} missing={report['summary']['missing']}",
+    )
+    return jsonify({"ok": True, "device_id": did, **report}), 200
+
+
+@app.route("/api/integrity/manifest", methods=["GET"])
+@require_login
+def api_integrity_manifest():
+    fmt = request.args.get("format", "json").lower()
+    did = request.args.get("device_id", "default").strip()
+    try:
+        troot = forensics.resolve_device_root(g.backup_root, did)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    if fmt == "csv":
+        csv_data = forensics.export_manifest_csv(troot)
+        return Response(
+            csv_data,
+            mimetype="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=evidence_manifest_{did}.csv"},
+        )
+    entries = forensics.load_evidence_manifest(troot)
+    return jsonify({"ok": True, "device_id": did, "count": len(entries), "entries": entries}), 200
+
+
+@app.route("/api/forensic-report/data", methods=["GET"])
+@require_login
+def api_forensic_report_data():
+    rep = _build_report()
+    data = forensics.build_forensic_report_data(g.backup_root, rep, _load_activity_for(g.backup_root, limit=200))
+    return jsonify({"ok": True, "report": data}), 200
+
+
+@app.route("/api/devices", methods=["GET"])
+@require_login
+def api_list_devices():
+    return jsonify({"ok": True, "devices": forensics.list_device_summaries(g.backup_root)}), 200
+
+
+@app.route("/api/devices", methods=["POST"])
+@require_login
+def api_register_device():
+    body = request.get_json(silent=True, force=True) or {}
+    did = (body.get("device_id") or "").strip()
+    if not did:
+        return jsonify({"ok": False, "error": "device_id is required"}), 400
+    try:
+        prof = forensics.register_device(
+            g.backup_root,
+            did,
+            label=body.get("label", ""),
+            model=body.get("model", ""),
+            android_version=body.get("android_version", ""),
+            serial=body.get("serial", ""),
+        )
+        _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "device_register", f"Registered device {prof['device_id']}")
+        return jsonify({"ok": True, "device": prof}), 200
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.route("/api/devices/<device_id>", methods=["DELETE"])
+@require_login
+def api_delete_device(device_id):
+    delete_data = request.args.get("delete_data", "0") == "1"
+    try:
+        ok = forensics.delete_device_profile(g.backup_root, device_id, delete_data=delete_data)
+        if not ok:
+            return jsonify({"ok": False, "error": "Device profile not found"}), 404
+        return jsonify({"ok": True}), 200
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.route("/api/devices/compare", methods=["GET"])
+@require_login
+def api_compare_devices():
+    dev_a = request.args.get("a", "default").strip()
+    dev_b = request.args.get("b", "default").strip()
+    try:
+        res = forensics.compare_devices(g.backup_root, dev_a, dev_b)
+        return jsonify({"ok": True, **res}), 200
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.route("/api/devices/duplicates", methods=["GET"])
+@require_login
+def api_device_duplicates():
+    return jsonify({"ok": True, **forensics.find_cross_device_duplicates(g.backup_root)}), 200
 
 
 @app.route("/download/zip", methods=["GET"])
@@ -1954,6 +2356,43 @@ svg.icon{
 .data-table th{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted);background:var(--bg-subtle)}
 .data-table tbody tr:hover td{background:var(--surface-hover)}
 .data-table td.wrap{white-space:normal}
+
+/* Shared page blocks (pages may override these locally) */
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px}
+.page-head h1{font-size:1.5rem;font-weight:600;letter-spacing:-0.025em}
+.page-head p{font-size:.84rem;color:var(--text-secondary);margin-top:3px;max-width:820px}
+.sync-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:5px 10px;border-radius:999px;border:1px solid var(--border);
+  background:var(--bg-subtle);font-size:.74rem;color:var(--text-secondary);
+}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:18px}
+.stat{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);padding:16px 18px;
+  box-shadow:var(--shadow-sm);transition:border-color .15s;
+}
+.stat:hover{border-color:var(--border-strong)}
+.stat-lbl{font-size:.72rem;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em}
+.stat-val{font-size:1.55rem;font-weight:600;letter-spacing:-0.025em;line-height:1.1;margin-top:6px}
+.panel{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-md);padding:20px;
+  box-shadow:var(--shadow-sm);min-width:0;
+}
+.panel-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+.panel-title{font-size:.9rem;font-weight:600;letter-spacing:-0.01em;display:flex;align-items:center;gap:8px}
+.panel-sub{font-size:.78rem;color:var(--text-muted)}
+.seg-ctrl{display:inline-flex;padding:2px;border-radius:var(--radius-sm);background:var(--bg-muted);border:1px solid var(--border)}
+.seg-btn{
+  padding:4px 10px;border:none;background:transparent;color:var(--text-secondary);
+  font-size:.76rem;font-weight:500;border-radius:4px;cursor:pointer;font-family:inherit;
+}
+.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
+select.input{cursor:pointer}
+@media(max-width:1180px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.stats{grid-template-columns:1fr}}
+
 """
 
 _UI_SCRIPT = """
@@ -2033,16 +2472,15 @@ _APP_SIDEBAR = """
       <a class="sb-link {{ 'active' if nav == 'carve' else '' }}" href="/carve">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg><span>Raw Image Carver</span></span>
       </a>
+      <a class="sb-link {{ 'active' if nav == 'recover' else '' }}" href="/recover">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="m8 11 3 3 3-3"/></svg><span>Deep Recovery</span></span>
+      </a>
       <a class="sb-link {{ 'active' if nav == 'restore' else '' }}" href="/restore">
         <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span>Restore Vault</span></span>
       </a>
-      <div class="sb-sec">Quick Channels</div>
-      {% for ch in ['camera_dcim', 'contacts', 'sms', 'call_logs', 'whatsapp', 'recovery/photos'] %}
-      <a class="sb-link" href="/viewer?category={{ ch }}">
-        <span class="sb-link-l"><span style="text-transform:capitalize">{{ ch.replace('_', ' ').replace('/', ' · ') }}</span></span>
-        <span class="sb-pill">{{ groups.get(ch, {}).get('count', 0) }}</span>
+      <a class="sb-link {{ 'active' if nav == 'forensics' else '' }}" href="/forensics">
+        <span class="sb-link-l"><svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>Forensics &amp; Devices</span></span>
       </a>
-      {% endfor %}
     </div>
     <div class="sb-foot">
       <div class="sb-user">
@@ -2243,14 +2681,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 .panel-sub{font-size:.78rem;color:var(--text-muted)}
 
 .dist-bar{
-  height:10px;border-radius:999px;background:var(--bg-muted);
+  height:14px;border-radius:999px;background:var(--bg-muted);
   overflow:hidden;display:flex;gap:2px;margin-bottom:14px;
 }
 .dist-seg{height:100%;transition:opacity .15s;min-width:4px}
 .dist-seg:hover{opacity:.75}
-.dist-legend{display:flex;flex-wrap:wrap;gap:14px}
+.dist-legend{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px 14px}
 .legend-item{display:flex;align-items:center;gap:6px;font-size:.76rem;color:var(--text-secondary)}
-.legend-swatch{width:8px;height:8px;border-radius:2px}
+.legend-swatch{width:9px;height:9px;border-radius:3px;flex-shrink:0}
 
 /* CLI Card */
 .cmd-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
@@ -2430,17 +2868,17 @@ footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);displ
           </div>
           {% if grand_count > 0 %}
             <div class="dist-bar">
-              {% set shades = ['var(--text)', 'var(--text-secondary)', 'var(--text-muted)', 'var(--border-strong)'] %}
+              {% set shades = ['#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ef4444', '#ec4899', '#8b5cf6', '#64748b'] %}
               {% for subdir, info in groups.items() if info.count > 0 %}
                 {% set pct = ((info.count / grand_count) * 100)|round(1) %}
-                <div class="dist-seg" style="width:{{ pct }}%;background:{{ shades[loop.index0 % 4] }}" data-tooltip="{{ subdir }}: {{ info.count }} files ({{ pct }}%)"></div>
+                <div class="dist-seg" style="width:{{ pct }}%;background:{{ shades[loop.index0 % 8] }}" data-tooltip="{{ subdir }}: {{ info.count }} files ({{ pct }}%)"></div>
               {% endfor %}
             </div>
             <div class="dist-legend">
               {% for subdir, info in groups.items() if info.count > 0 %}
-                {% if loop.index <= 8 %}
+                {% if loop.index <= 12 %}
                 <div class="legend-item">
-                  <span class="legend-swatch" style="background:{{ shades[loop.index0 % 4] }}"></span>
+                  <span class="legend-swatch" style="background:{{ shades[loop.index0 % 8] }}"></span>
                   <span>{{ subdir.replace('_', ' ') }}</span>
                   <span class="mono tabular" style="color:var(--text-muted)">{{ info.count }}</span>
                 </div>
@@ -3202,9 +3640,9 @@ REPORT_HTML = """<!DOCTYPE html>
 .stat{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);padding:16px 18px;box-shadow:var(--shadow-sm)}
 .stat-lbl{font-size:.72rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted)}
 .stat-val{font-size:1.45rem;font-weight:600;letter-spacing:-0.02em;margin-top:6px}
-.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);box-shadow:var(--shadow-sm);overflow:auto}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);box-shadow:var(--shadow-sm);overflow:auto;padding:0}
 .panel + .panel{margin-top:16px}
-.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 16px 0}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 16px 0;margin-bottom:0}
 .panel-title{font-size:.9rem;font-weight:600}
 .zero{color:var(--text-muted)}
 @media(max-width:900px){.stats{grid-template-columns:1fr 1fr}}
@@ -3292,17 +3730,25 @@ MAP_HTML = """<!DOCTYPE html>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
 """ + _UI_CSS + """
-.map-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.map-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
 .map-panel{
-  background:var(--surface);border:1px solid var(--border);
-  border-radius:var(--radius-lg);padding:14px;box-shadow:var(--shadow-sm);margin-bottom:18px;
+  position:relative;background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--radius-lg);padding:10px;box-shadow:var(--shadow-sm);margin-bottom:18px;
 }
-#map{height:430px;border-radius:var(--radius-md);border:1px solid var(--border);z-index:1;background:var(--bg-muted)}
-[data-theme="dark"] #map .leaflet-tile-pane{filter:brightness(.88) contrast(1.06) saturate(.85)}
-.exif-bar{
-  display:flex;align-items:center;justify-content:space-between;
-  gap:10px;flex-wrap:wrap;margin-bottom:14px;
+#map{height:clamp(300px,50vh,520px);border-radius:var(--radius-md);z-index:1;background:var(--bg-muted)}
+[data-theme="dark"] #map .leaflet-tile-pane{filter:brightness(.82) contrast(1.05) saturate(.8)}
+[data-theme="dark"] .leaflet-container{background:#111113}
+[data-theme="dark"] .leaflet-popup-content-wrapper,[data-theme="dark"] .leaflet-popup-tip{background:var(--surface);color:var(--text)}
+[data-theme="dark"] .leaflet-container a{color:#60a5fa}
+.map-tools{position:absolute;top:20px;right:20px;z-index:500;display:flex;gap:6px}
+.map-note{
+  position:absolute;left:50%;bottom:26px;transform:translateX(-50%);z-index:500;
+  background:var(--surface);border:1px solid var(--border);border-radius:999px;box-shadow:var(--shadow-md);
+  padding:6px 14px;font-size:.78rem;color:var(--text-secondary);display:none;white-space:nowrap;max-width:90%;overflow:hidden;text-overflow:ellipsis;
 }
+.exif-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.exif-bar-l{display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:1;min-width:0}
+.exif-count{font-size:.76rem;color:var(--text-muted);margin-bottom:12px}
 .exif-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
 .exif-card{
   background:var(--surface);border:1px solid var(--border);
@@ -3322,20 +3768,25 @@ MAP_HTML = """<!DOCTYPE html>
 .exif-body{padding:11px 12px;display:flex;flex-direction:column;gap:4px;font-size:.74rem;color:var(--text-secondary);flex:1}
 .exif-name{font-weight:600;font-size:.8rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .exif-meta-row{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--text-muted);font-size:.71rem}
+.exif-meta-row span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .exif-foot{
   display:flex;align-items:center;justify-content:space-between;gap:8px;
   margin-top:auto;padding-top:8px;border-top:1px solid var(--border);font-size:.72rem;
 }
+.exif-foot a{color:var(--text-secondary);text-decoration:underline;text-underline-offset:2px}
 .gps-link{
   color:var(--text);font-family:var(--font-mono);font-size:.7rem;font-weight:500;
-  text-decoration:none;cursor:pointer;background:none;border:none;padding:0;
+  cursor:pointer;background:none;border:none;padding:0;
 }
 .gps-link:hover{text-decoration:underline}
 .empty-state{
   grid-column:1/-1;padding:42px 24px;text-align:center;
   background:var(--surface);border:1px dashed var(--border-strong);
-  border-radius:var(--radius-lg);color:var(--text-muted);font-size:.84rem;
+  border-radius:var(--radius-lg);color:var(--text-muted);font-size:.84rem;line-height:1.6;
 }
+.more-row{display:flex;justify-content:center;margin-top:16px}
+.pop{font-size:12px;line-height:1.45;width:170px}
+.pop img{width:100%;height:110px;object-fit:cover;border-radius:6px;display:block;margin-bottom:6px;background:#e4e4e7}
 @media(max-width:860px){.map-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:520px){.map-stats{grid-template-columns:1fr}}
 </style>
@@ -3371,119 +3822,169 @@ MAP_HTML = """<!DOCTYPE html>
       </div>
 
       <section class="map-stats">
-        <div class="stat"><div class="stat-lbl">Photos Scanned</div><div id="exTotal" class="stat-val tabular">0</div></div>
-        <div class="stat"><div class="stat-lbl">GPS Tagged</div><div id="exGps" class="stat-val tabular" style="color:#059669">0</div></div>
-        <div class="stat"><div class="stat-lbl">Camera Models</div><div id="exCams" class="stat-val tabular">0</div></div>
-        <div class="stat"><div class="stat-lbl">Without GPS</div><div id="exNoGps" class="stat-val tabular">0</div></div>
+        <div class="stat"><div class="stat-lbl">Photos Scanned</div><div id="exTotal" class="stat-val tabular">–</div></div>
+        <div class="stat"><div class="stat-lbl">GPS Tagged</div><div id="exGps" class="stat-val tabular" style="color:#059669">–</div></div>
+        <div class="stat"><div class="stat-lbl">Camera Models</div><div id="exCams" class="stat-val tabular">–</div></div>
+        <div class="stat"><div class="stat-lbl">Without GPS</div><div id="exNoGps" class="stat-val tabular">–</div></div>
       </section>
 
       <section class="map-panel">
+        <div class="map-tools">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="fitMap()">Fit all</button>
+        </div>
         <div id="map"></div>
+        <div id="mapNote" class="map-note"></div>
       </section>
 
       <div class="exif-bar">
-        <input id="exifSearch" class="input" type="search" placeholder="Filter by filename, camera, or date…" oninput="renderExif()" style="width:280px;max-width:100%">
+        <div class="exif-bar-l">
+          <input id="exifSearch" class="input" type="search" placeholder="Filter by filename, camera, or date…" oninput="resetExif()" style="width:280px;max-width:100%">
+          <select id="exifCam" class="input" onchange="resetExif()" style="max-width:220px"><option value="">All cameras</option></select>
+        </div>
         <div class="seg-ctrl">
           <button type="button" class="seg-btn active" id="btnExifAll" onclick="setExifFilter('all')">All Photos</button>
           <button type="button" class="seg-btn" id="btnExifGps" onclick="setExifFilter('gps')">GPS Tagged Only</button>
         </div>
       </div>
+      <div id="exifCount" class="exif-count"></div>
       <div id="exifGrid" class="exif-grid"></div>
+      <div class="more-row"><button type="button" id="exifMore" class="btn btn-secondary" onclick="showMoreExif()" style="display:none">Show more</button></div>
     </main>
   </div>
 </div>
 <script>
 """ + _UI_SCRIPT + """
-let EXIF_ITEMS = [];
+const PAGE = 60;
+let EXIF_ITEMS = [], SHOWN = [];
 let EXIF_FILTER = 'all';
-let LEAFLET_MAP = null;
+let LIMIT = PAGE;
+let LEAFLET_MAP = null, MARKERS = null;
 
 function esc(s){
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
+function hasGps(i){ return i.lat !== null && i.lon !== null; }
+function catLabel(c){ return String(c || '').split('_').join(' '); }
 
 function setExifFilter(mode){
   EXIF_FILTER = mode;
   document.getElementById('btnExifAll').classList.toggle('active', mode === 'all');
   document.getElementById('btnExifGps').classList.toggle('active', mode === 'gps');
-  renderExif();
+  resetExif();
 }
+function resetExif(){ LIMIT = PAGE; renderExif(); }
+function showMoreExif(){ LIMIT += PAGE; renderExif(); }
 
 function focusGps(lat, lon){
-  if (LEAFLET_MAP) {
-    LEAFLET_MAP.setView([lat, lon], 15);
-    window.scrollTo({top: 0, behavior: 'smooth'});
+  if (!LEAFLET_MAP) return;
+  LEAFLET_MAP.setView([lat, lon], 15);
+  document.getElementById('map').scrollIntoView({behavior: 'smooth', block: 'center'});
+}
+function fitMap(){
+  if (!LEAFLET_MAP) return;
+  const pts = SHOWN.filter(hasGps).map(i => [i.lat, i.lon]);
+  if (pts.length) LEAFLET_MAP.fitBounds(pts, {padding: [40, 40], maxZoom: 14});
+  else LEAFLET_MAP.setView([20, 0], 2);
+}
+
+function filterItems(){
+  const q = (document.getElementById('exifSearch').value || '').toLowerCase().trim();
+  const cam = document.getElementById('exifCam').value;
+  return EXIF_ITEMS.filter(function(i){
+    if (EXIF_FILTER === 'gps' && !hasGps(i)) return false;
+    if (cam && i.camera !== cam) return false;
+    if (q && !((i.name + ' ' + i.camera + ' ' + i.taken_at + ' ' + i.category).toLowerCase().includes(q))) return false;
+    return true;
+  });
+}
+
+function updateMarkers(){
+  if (!LEAFLET_MAP) return;
+  MARKERS.clearLayers();
+  const pts = [];
+  SHOWN.forEach(function(it){
+    if (!hasGps(it)) return;
+    pts.push([it.lat, it.lon]);
+    L.marker([it.lat, it.lon]).addTo(MARKERS).bindPopup(
+      '<div class="pop"><img alt="" src="' + esc(it.thumb) + '"><b>' + esc(it.name) + '</b><br>' +
+      esc(it.camera || 'Unknown camera') + '<br>' + esc(it.taken_at) + '<br>' +
+      '<a href="' + esc(it.url) + '" target="_blank" rel="noopener">Open photo ↗</a></div>');
+  });
+  const note = document.getElementById('mapNote');
+  if (!pts.length) {
+    note.innerText = EXIF_ITEMS.some(hasGps) ? 'No GPS-tagged photos match the current filter' : 'None of your photos carry GPS coordinates';
+    note.style.display = 'block';
+  } else {
+    note.style.display = 'none';
   }
+  fitMap();
 }
 
 function renderExif(){
+  SHOWN = filterItems();
   const grid = document.getElementById('exifGrid');
-  const q = (document.getElementById('exifSearch').value || '').toLowerCase();
-  const shown = EXIF_ITEMS.filter(function(i){
-    if (EXIF_FILTER === 'gps' && (i.lat === null || i.lon === null)) return false;
-    if (q && !(i.name + ' ' + i.camera + ' ' + i.taken_at + ' ' + i.category).toLowerCase().includes(q)) return false;
-    return true;
-  });
-  if (!shown.length) {
+  const gpsN = SHOWN.filter(hasGps).length;
+  document.getElementById('exifCount').innerText = EXIF_ITEMS.length
+    ? ('Showing ' + Math.min(LIMIT, SHOWN.length) + ' of ' + SHOWN.length + ' photo(s) · ' + gpsN + ' on map')
+    : '';
+  const more = document.getElementById('exifMore');
+  more.style.display = SHOWN.length > LIMIT ? '' : 'none';
+  more.innerText = 'Show ' + Math.min(PAGE, SHOWN.length - LIMIT) + ' more';
+  updateMarkers();
+  if (!SHOWN.length) {
     grid.innerHTML = '<div class="empty-state">' +
-      (EXIF_ITEMS.length ? 'No photos match the current filter. Try switching to <strong>All Photos</strong>.' : 'No photos in your vault yet. Back up Camera Roll or Recovery photos and click <strong>Rescan</strong>.') +
+      (EXIF_ITEMS.length ? 'No photos match the current filter. Try switching to <strong>All Photos</strong> or clearing the search.' : 'No photos in your vault yet.<br>Back up Camera Roll or Recovery photos, then click <strong>Rescan</strong>.') +
       '</div>';
     return;
   }
-  grid.innerHTML = shown.map(function(it){
-    const hasGps = it.lat !== null && it.lon !== null;
-    const osmUrl = hasGps ? ('https://www.openstreetmap.org/?mlat=' + it.lat + '&mlon=' + it.lon + '#map=15/' + it.lat + '/' + it.lon) : '';
+  grid.innerHTML = SHOWN.slice(0, LIMIT).map(function(it){
+    const gps = hasGps(it);
+    const osmUrl = gps ? ('https://www.openstreetmap.org/?mlat=' + it.lat + '&mlon=' + it.lon + '#map=15/' + it.lat + '/' + it.lon) : '';
     return '<div class="exif-card">' +
-      '<a class="exif-thumb" href="' + esc(it.url) + '" target="_blank">' +
-        '<img src="' + esc(it.url) + '" loading="lazy" alt="' + esc(it.name) + '">' +
-        '<span class="exif-tag ' + (hasGps ? 'gps' : '') + '">' + (hasGps ? 'GPS' : esc(it.category.replace('_', ' '))) + '</span>' +
+      '<a class="exif-thumb" href="' + esc(it.url) + '" target="_blank" rel="noopener">' +
+        '<img src="' + esc(it.thumb) + '" loading="lazy" alt="' + esc(it.name) + '">' +
+        '<span class="exif-tag ' + (gps ? 'gps' : '') + '">' + (gps ? 'GPS' : esc(catLabel(it.category))) + '</span>' +
       '</a>' +
       '<div class="exif-body">' +
         '<div class="exif-name" title="' + esc(it.name) + '">' + esc(it.name) + '</div>' +
         '<div class="exif-meta-row"><span>' + esc(it.camera || 'Unknown camera') + '</span><span class="mono">' + esc(it.resolution || '') + '</span></div>' +
         '<div class="mono" style="font-size:.7rem;color:var(--text-muted)">' + esc(it.taken_at) + '</div>' +
         '<div class="exif-foot">' +
-          (hasGps
-            ? '<button type="button" class="gps-link" onclick="focusGps(' + it.lat + ',' + it.lon + ')">' + it.lat + ', ' + it.lon + '</button><a href="' + osmUrl + '" target="_blank" style="color:var(--text-secondary);text-decoration:underline">OSM ↗</a>'
-            : '<span style="color:var(--text-muted)">No GPS tag</span><a href="' + esc(it.url) + '" download style="color:var(--text-secondary);text-decoration:underline">Download</a>') +
+          (gps
+            ? '<button type="button" class="gps-link" data-lat="' + it.lat + '" data-lon="' + it.lon + '" title="Show on map">' + it.lat.toFixed(4) + ', ' + it.lon.toFixed(4) + '</button><a href="' + osmUrl + '" target="_blank" rel="noopener">OSM ↗</a>'
+            : '<span style="color:var(--text-muted)">No GPS tag</span><a href="' + esc(it.url) + '" download>Download</a>') +
         '</div>' +
       '</div></div>';
   }).join('');
 }
 
+document.getElementById('exifGrid').addEventListener('click', function(e){
+  const b = e.target.closest('.gps-link');
+  if (b) focusGps(parseFloat(b.dataset.lat), parseFloat(b.dataset.lon));
+});
+window.addEventListener('resize', function(){ if (LEAFLET_MAP) LEAFLET_MAP.invalidateSize(); });
+
 (async function(){
   const summary = document.getElementById('gpsSummary');
   try {
-    const res = await fetch('/api/exif');
-    const data = await res.json();
+    const data = await (await fetch('/api/exif')).json();
     EXIF_ITEMS = data.items || [];
     const gpsCount = data.with_gps || 0;
-    const camSet = new Set(EXIF_ITEMS.map(i => i.camera).filter(Boolean));
+    const cams = Array.from(new Set(EXIF_ITEMS.map(i => i.camera).filter(Boolean))).sort();
     document.getElementById('exTotal').innerText = EXIF_ITEMS.length;
     document.getElementById('exGps').innerText = gpsCount;
-    document.getElementById('exCams').innerText = camSet.size;
+    document.getElementById('exCams').innerText = cams.length;
     document.getElementById('exNoGps').innerText = Math.max(0, EXIF_ITEMS.length - gpsCount);
+    document.getElementById('exifCam').innerHTML = '<option value="">All cameras</option>' + cams.map(c => '<option value="' + esc(c) + '">' + esc(c) + '</option>').join('');
     if (data.error) {
       summary.innerText = 'Error: ' + data.error + ' — restart the server via ./start.sh so .venv is used.';
     } else {
-      summary.innerText = EXIF_ITEMS.length + ' photo(s) indexed across camera, gallery, messaging & recovery · ' + gpsCount + ' plotted on map.';
+      summary.innerText = EXIF_ITEMS.length + ' photo(s) indexed across camera, gallery, messaging & recovery · ' + gpsCount + ' with GPS.';
     }
     if (typeof L !== 'undefined') {
-      LEAFLET_MAP = L.map('map').setView([20.5937, 78.9629], 4);
+      LEAFLET_MAP = L.map('map', {worldCopyJump: true}).setView([20, 0], 2);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(LEAFLET_MAP);
-      const bounds = [];
-      for (const it of EXIF_ITEMS) {
-        if (it.lat !== null && it.lon !== null) {
-          bounds.push([it.lat, it.lon]);
-          L.marker([it.lat, it.lon]).addTo(LEAFLET_MAP).bindPopup(
-            '<div style="font-size:12px;line-height:1.45"><b>' + esc(it.name) + '</b><br>' +
-            esc(it.camera || 'Unknown camera') + '<br>' +
-            esc(it.taken_at) + '<br>' +
-            '<a href="' + esc(it.url) + '" target="_blank">Open photo ↗</a></div>'
-          );
-        }
-      }
-      if (bounds.length) LEAFLET_MAP.fitBounds(bounds, {padding: [30, 30]});
+      MARKERS = L.layerGroup().addTo(LEAFLET_MAP);
     } else {
       document.getElementById('map').innerHTML = '<div style="padding:24px;color:var(--text-muted);font-size:.84rem">Map tiles unavailable (offline). Photo EXIF metadata is still listed below.</div>';
     }
@@ -3503,10 +4004,49 @@ ANALYTICS_HTML = """<!DOCTYPE html>
 <title>Comms Analytics · PixelVault</title>
 <style>
 """ + _UI_CSS + """
-.filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
-.data-table{width:100%;border-collapse:collapse;font-size:.8rem}
-.data-table th,.data-table td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left}
-.data-table th{color:var(--text-muted);font-weight:600}
+.an-split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px;margin-bottom:18px}
+.an-legend{display:flex;gap:14px;font-size:.74rem;color:var(--text-secondary)}
+.an-legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;vertical-align:baseline}
+.c-sms{background:#6366f1}.c-call{background:#10b981}
+.chart{display:flex;align-items:flex-end;gap:8px;height:215px;padding-top:8px}
+.chart-col{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:6px}
+.chart-stack{width:100%;max-width:38px;display:flex;flex-direction:column;justify-content:flex-end;flex:1;border-radius:5px 5px 0 0;overflow:hidden}
+.chart-stack div{width:100%;min-height:0;transition:opacity .15s}
+.chart-col:hover .chart-stack div{opacity:.8}
+.chart-lbl{font-size:.64rem;color:var(--text-muted);font-family:var(--font-mono);white-space:nowrap}
+.top-list{display:flex;flex-direction:column;gap:4px;max-height:218px;overflow-y:auto;margin:0 -6px;padding:0 6px}
+.top-row{
+  display:grid;grid-template-columns:22px minmax(0,1fr) auto;align-items:center;gap:10px;
+  padding:7px 8px;border-radius:var(--radius-sm);border:1px solid transparent;
+  background:none;color:inherit;text-align:left;cursor:pointer;width:100%;font-family:inherit;
+}
+.top-row:hover{background:var(--bg-muted)}
+.top-row.on{background:var(--bg-muted);border-color:var(--border-strong)}
+.top-rank{font-size:.68rem;font-family:var(--font-mono);color:var(--text-muted);text-align:center}
+.top-name{display:block;font-size:.8rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-num{display:block;font-size:.68rem;color:var(--text-muted);font-family:var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-bar{display:block;height:4px;border-radius:999px;background:var(--bg-muted);margin-top:5px;overflow:hidden}
+.top-bar span{display:block;height:100%;background:var(--text);border-radius:999px}
+.top-cnt{font-size:.72rem;font-family:var(--font-mono);color:var(--text-secondary);text-align:right;white-space:nowrap}
+.filters{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.filters .input{min-width:0}
+.res-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;font-size:.76rem;color:var(--text-muted)}
+.tbl-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius-md)}
+.tbl-wrap .data-table th:first-child,.tbl-wrap .data-table td:first-child{padding-left:14px}
+.data-table td.det{white-space:normal;min-width:260px;max-width:520px;line-height:1.45;color:var(--text-secondary);word-break:break-word}
+.data-table td.dt{font-family:var(--font-mono);font-size:.74rem;color:var(--text-secondary)}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:.68rem;font-weight:600;border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary);text-transform:capitalize}
+.badge.k-sms{color:#6366f1;border-color:rgba(99,102,241,.35);background:rgba(99,102,241,.1)}
+.badge.k-call{color:#059669;border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.1)}
+.badge.d-in{color:#2563eb;border-color:rgba(37,99,235,.3);background:rgba(37,99,235,.08)}
+.badge.d-out{color:#7c3aed;border-color:rgba(124,58,237,.3);background:rgba(124,58,237,.08)}
+.badge.d-bad{color:#dc2626;border-color:rgba(220,38,38,.3);background:rgba(220,38,38,.08)}
+.ct-name{font-weight:600;color:var(--text)}
+.ct-num{font-family:var(--font-mono);font-size:.74rem;color:var(--text-muted)}
+.empty-box{padding:46px 24px;text-align:center;color:var(--text-muted);font-size:.86rem;line-height:1.6}
+.empty-box strong{display:block;color:var(--text);font-size:.98rem;margin-bottom:6px}
+.more-row{display:flex;justify-content:center;margin-top:14px}
+@media(max-width:1000px){.an-split{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -3516,65 +4056,217 @@ ANALYTICS_HTML = """<!DOCTYPE html>
   <div class="app-main">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu"><svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg></button>
         <div class="crumb"><span>PixelVault</span><span>/</span><strong>Comms Analytics</strong></div>
       </div>
       <div class="topbar-right">""" + _THEME_BTN_HTML + """</div>
     </header>
     <main class="app-content">
-      <div class="page-head"><div><h1>SMS &amp; Call Log Analytics</h1><p>Filter communications by number, direction, or call duration.</p></div></div>
+      <div class="page-head">
+        <div><h1>SMS &amp; Call Log Analytics</h1><p id="anSummary">Filter communications by number, direction, or call duration.</p></div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnCsv" onclick="exportCsv()" disabled>
+          <svg class="icon" style="width:13px;height:13px" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          <span>Export CSV</span>
+        </button>
+      </div>
+
       <section class="stats">
-        <div class="stat"><div class="stat-lbl">Total SMS</div><div id="stSms" class="stat-val tabular">0</div></div>
-        <div class="stat"><div class="stat-lbl">Total Calls</div><div id="stCalls" class="stat-val tabular">0</div></div>
-        <div class="stat"><div class="stat-lbl">Call Duration</div><div id="stDur" class="stat-val tabular">0m</div></div>
-        <div class="stat"><div class="stat-lbl">Unique Contacts</div><div id="stTop" class="stat-val tabular">0</div></div>
+        <div class="stat"><div class="stat-lbl">Total SMS</div><div id="stSms" class="stat-val tabular">–</div></div>
+        <div class="stat"><div class="stat-lbl">Total Calls</div><div id="stCalls" class="stat-val tabular">–</div></div>
+        <div class="stat"><div class="stat-lbl">Call Duration</div><div id="stDur" class="stat-val tabular">–</div></div>
+        <div class="stat"><div class="stat-lbl">Unique Contacts</div><div id="stTop" class="stat-val tabular">–</div></div>
       </section>
-      <section class="panel" style="margin-bottom:18px">
-        <div class="panel-head"><div class="panel-title">Top Contacted Numbers</div></div>
-        <div id="topList" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
-      </section>
-      <section class="panel">
-        <div class="filters">
-          <input id="qNum" class="input" placeholder="Search number, name, or message…" oninput="renderRows()" style="flex:1;min-width:200px">
-          <select id="qKind" class="input" onchange="renderRows()"><option value="">All (SMS &amp; Calls)</option><option value="sms">SMS only</option><option value="call">Calls only</option></select>
-          <input id="qMinDur" class="input" type="number" min="0" placeholder="Min duration (sec)" oninput="renderRows()" style="width:160px">
+
+      <div id="anEmpty" class="panel" style="display:none">
+        <div class="empty-box"><strong>No SMS or call logs in your vault yet</strong>
+          Run an <a href="/adb" style="text-decoration:underline">ADB USB backup</a> with <em>SMS</em> and <em>Call Logs</em> selected, or run the Termux client with <code>--sms --call-logs</code>.</div>
+      </div>
+
+      <div id="anBody" style="display:none">
+        <div class="an-split">
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title">Activity by month</div>
+              <div class="an-legend"><span><i class="c-sms"></i>SMS</span><span><i class="c-call"></i>Calls</span></div>
+            </div>
+            <div id="chart" class="chart"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><div class="panel-title">Top contacted</div><span class="panel-sub" id="topHint">Click to filter</span></div>
+            <div id="topList" class="top-list"></div>
+          </section>
         </div>
-        <div style="overflow-x:auto">
-          <table class="data-table">
-            <thead><tr><th>Kind</th><th>Direction</th><th>Contact / Number</th><th>Date</th><th>Details</th></tr></thead>
-            <tbody id="commsBody"></tbody>
-          </table>
-        </div>
-      </section>
+
+        <section class="panel">
+          <div class="filters">
+            <input id="qNum" class="input" type="search" placeholder="Search number, name, or message…" oninput="resetPage()" style="flex:1;min-width:220px">
+            <select id="qKind" class="input" onchange="resetPage()"><option value="">SMS &amp; Calls</option><option value="sms">SMS only</option><option value="call">Calls only</option></select>
+            <select id="qDir" class="input" onchange="resetPage()"><option value="">Any direction</option><option value="in">Incoming</option><option value="out">Outgoing</option><option value="missed">Missed / rejected</option></select>
+            <input id="qMinDur" class="input" type="number" min="0" placeholder="Min call secs" oninput="resetPage()" style="width:130px">
+            <select id="qSort" class="input" onchange="resetPage()"><option value="new">Newest first</option><option value="old">Oldest first</option></select>
+          </div>
+          <div class="res-bar"><span id="resCount"></span><button type="button" class="btn btn-ghost btn-sm" id="btnReset" onclick="resetFilters()" style="display:none">Clear filters</button></div>
+          <div class="tbl-wrap">
+            <table class="data-table">
+              <thead><tr><th>Type</th><th>Direction</th><th>Contact</th><th>Date</th><th>Details</th></tr></thead>
+              <tbody id="commsBody"></tbody>
+            </table>
+          </div>
+          <div class="more-row"><button type="button" id="btnMore" class="btn btn-secondary" onclick="showMore()" style="display:none">Show more</button></div>
+        </section>
+      </div>
     </main>
   </div>
 </div>
+<div id="pvToast" class="toast"></div>
 <script>
 """ + _UI_SCRIPT + """
-let ALL_RECS = [];
-function renderRows(){
-  const q = document.getElementById('qNum').value.toLowerCase();
-  const k = document.getElementById('qKind').value;
-  const md = parseInt(document.getElementById('qMinDur').value || '0', 10);
-  const tbody = document.getElementById('commsBody');
-  const filtered = ALL_RECS.filter(r => {
-    if (k && r.kind !== k) return false;
-    if (md > 0 && r.duration < md) return false;
-    if (q && !(r.number + ' ' + r.name + ' ' + r.body + ' ' + r.direction).toLowerCase().includes(q)) return false;
-    return true;
-  }).slice(0, 400);
-  tbody.innerHTML = filtered.map(r => '<tr><td class="mono">' + r.kind.toUpperCase() + '</td><td class="mono">' + r.direction + '</td><td><strong>' + (r.name || '') + '</strong> <span class="mono">' + r.number + '</span></td><td class="mono">' + r.date + '</td><td>' + (r.body || '').replace(/</g,'&lt;').slice(0,120) + '</td></tr>').join('') || '<tr><td colspan="5">No matching records.</td></tr>';
+const PAGE = 100;
+let ALL_RECS = [], FILTERED = [], LIMIT = PAGE, TOPS = [];
+
+function esc(s){
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
+function fmtDur(sec){
+  sec = Math.round(sec || 0);
+  if (sec < 60) return sec + 's';
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h) return h + 'h ' + m + 'm';
+  return m + 'm' + (s ? ' ' + s + 's' : '');
+}
+function dirClass(r){
+  const d = (r.direction || '').toLowerCase();
+  if (d === 'inbox' || d === 'incoming') return 'd-in';
+  if (d === 'sent' || d === 'outgoing' || d === 'outbox') return 'd-out';
+  if (d === 'missed' || d === 'rejected' || d === 'blocked' || d === 'failed') return 'd-bad';
+  return '';
+}
+function dirGroup(r){
+  const c = dirClass(r);
+  return c === 'd-in' ? 'in' : c === 'd-out' ? 'out' : c === 'd-bad' ? 'missed' : '';
+}
+function contactKey(r){ return (String(r.number || '').replace(/[^0-9]/g, '').slice(-10)) || r.number || 'unknown'; }
+
+function renderChart(){
+  const months = {};
+  ALL_RECS.forEach(function(r){
+    const m = String(r.date || '').slice(0, 7);
+    if (m.length !== 7) return;
+    const e = months[m] || (months[m] = {sms: 0, call: 0});
+    e[r.kind === 'call' ? 'call' : 'sms']++;
+  });
+  const keys = Object.keys(months).sort().slice(-12);
+  const max = Math.max.apply(null, keys.map(k => months[k].sms + months[k].call).concat([1]));
+  const box = document.getElementById('chart');
+  if (!keys.length) { box.innerHTML = '<div class="empty-box" style="width:100%">No dated records to chart.</div>'; return; }
+  box.innerHTML = keys.map(function(k){
+    const e = months[k], tot = e.sms + e.call;
+    return '<div class="chart-col" title="' + esc(k + ': ' + e.sms + ' SMS, ' + e.call + ' calls') + '">' +
+      '<div class="chart-stack" style="height:' + Math.max(4, Math.round(tot / max * 100)) + '%">' +
+      '<div class="c-call" style="flex:' + e.call + '"></div><div class="c-sms" style="flex:' + e.sms + '"></div></div>' +
+      '<div class="chart-lbl">' + esc(k.slice(2).replace('-', '/')) + '</div></div>';
+  }).join('');
+}
+
+function renderTop(){
+  const sel = document.getElementById('qNum').value.trim();
+  const max = Math.max.apply(null, TOPS.map(t => t.sms + t.calls).concat([1]));
+  document.getElementById('topList').innerHTML = TOPS.map(function(t, i){
+    const total = t.sms + t.calls;
+    const label = t.name || t.number || 'Unknown';
+    return '<button type="button" class="top-row' + (sel && sel === t.number ? ' on' : '') + '" data-num="' + esc(t.number) + '">' +
+      '<span class="top-rank">' + (i + 1) + '</span>' +
+      '<span style="min-width:0"><span class="top-name">' + esc(label) + '</span>' +
+      (t.name ? '<span class="top-num">' + esc(t.number) + '</span>' : '') +
+      '<span class="top-bar"><span style="width:' + Math.round(total / max * 100) + '%"></span></span></span>' +
+      '<span class="top-cnt">' + t.sms + ' sms · ' + t.calls + ' calls</span></button>';
+  }).join('') || '<div class="empty-box">No contacts yet.</div>';
+}
+
+function applyFilters(){
+  const q = document.getElementById('qNum').value.toLowerCase().trim();
+  const k = document.getElementById('qKind').value;
+  const dr = document.getElementById('qDir').value;
+  const md = parseInt(document.getElementById('qMinDur').value || '0', 10);
+  const old = document.getElementById('qSort').value === 'old';
+  FILTERED = ALL_RECS.filter(function(r){
+    if (k && r.kind !== k) return false;
+    if (dr && dirGroup(r) !== dr) return false;
+    if (md > 0 && !(r.kind === 'call' && r.duration >= md)) return false;
+    if (q && !((r.number + ' ' + r.name + ' ' + r.body + ' ' + r.direction).toLowerCase().includes(q))) return false;
+    return true;
+  });
+  if (old) FILTERED = FILTERED.slice().reverse();
+}
+
+function renderRows(){
+  applyFilters();
+  const rows = FILTERED.slice(0, LIMIT);
+  document.getElementById('commsBody').innerHTML = rows.map(function(r){
+    const who = r.name
+      ? '<span class="ct-name">' + esc(r.name) + '</span><br><span class="ct-num">' + esc(r.number) + '</span>'
+      : '<span class="ct-name">' + esc(r.number || 'Unknown') + '</span>';
+    const det = r.kind === 'call' ? ('Call · ' + fmtDur(r.duration)) : esc(r.body || '');
+    return '<tr><td><span class="badge k-' + (r.kind === 'call' ? 'call' : 'sms') + '">' + (r.kind === 'call' ? 'Call' : 'SMS') + '</span></td>' +
+      '<td><span class="badge ' + dirClass(r) + '">' + esc(r.direction || '—') + '</span></td>' +
+      '<td>' + who + '</td><td class="dt">' + esc(r.date || '—') + '</td><td class="det">' + det + '</td></tr>';
+  }).join('') || '<tr><td colspan="5"><div class="empty-box">No records match the current filters.</div></td></tr>';
+  document.getElementById('resCount').innerText = 'Showing ' + Math.min(LIMIT, FILTERED.length).toLocaleString() + ' of ' + FILTERED.length.toLocaleString() + ' record(s)';
+  const more = document.getElementById('btnMore');
+  more.style.display = FILTERED.length > LIMIT ? '' : 'none';
+  more.innerText = 'Show ' + Math.min(PAGE, FILTERED.length - LIMIT) + ' more';
+  const active = document.getElementById('qNum').value || document.getElementById('qKind').value || document.getElementById('qDir').value || document.getElementById('qMinDur').value;
+  document.getElementById('btnReset').style.display = active ? '' : 'none';
+  document.getElementById('btnCsv').disabled = !FILTERED.length;
+  renderTop();
+}
+function resetPage(){ LIMIT = PAGE; renderRows(); }
+function showMore(){ LIMIT += PAGE; renderRows(); }
+function resetFilters(){
+  ['qNum', 'qKind', 'qDir', 'qMinDur'].forEach(id => { document.getElementById(id).value = ''; });
+  resetPage();
+}
+
+function exportCsv(){
+  const cell = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+  const lines = [['kind', 'direction', 'name', 'number', 'date', 'duration_sec', 'body'].join(',')].concat(
+    FILTERED.map(r => [r.kind, r.direction, r.name, r.number, r.date, r.duration, r.body].map(cell).join(',')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join(String.fromCharCode(10))], {type: 'text/csv'}));
+  a.download = 'comms_export.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+document.getElementById('topList').addEventListener('click', function(e){
+  const b = e.target.closest('.top-row');
+  if (!b) return;
+  const input = document.getElementById('qNum');
+  input.value = (input.value === b.dataset.num) ? '' : b.dataset.num;
+  resetPage();
+});
+
 (async function(){
-  const res = await fetch('/api/analytics');
-  const d = await res.json();
-  document.getElementById('stSms').innerText = d.sms_count || 0;
-  document.getElementById('stCalls').innerText = d.calls_count || 0;
-  document.getElementById('stDur').innerText = Math.round((d.total_call_seconds || 0) / 60) + 'm';
-  document.getElementById('stTop').innerText = (d.top_contacts || []).length;
-  document.getElementById('topList').innerHTML = (d.top_contacts || []).map(t => '<button class="btn btn-secondary btn-sm" onclick="document.getElementById(\\'qNum\\').value=\\'' + (t.number||'').replace(/'/g,'') + '\\';renderRows()">' + (t.name || t.number) + ' (' + (t.sms + t.calls) + ')</button>').join('');
-  ALL_RECS = d.records || [];
-  renderRows();
+  try {
+    const d = await (await fetch('/api/analytics')).json();
+    ALL_RECS = d.records || [];
+    TOPS = d.top_contacts || [];
+    document.getElementById('stSms').innerText = (d.sms_count || 0).toLocaleString();
+    document.getElementById('stCalls').innerText = (d.calls_count || 0).toLocaleString();
+    document.getElementById('stDur').innerText = fmtDur(d.total_call_seconds || 0);
+    document.getElementById('stTop').innerText = new Set(ALL_RECS.map(contactKey)).size.toLocaleString();
+    if (!d.sms_count && !d.calls_count) {
+      document.getElementById('anEmpty').style.display = '';
+      document.getElementById('anSummary').innerText = 'No communications have been backed up yet.';
+      return;
+    }
+    document.getElementById('anSummary').innerText = 'Filter ' + ((d.sms_count || 0) + (d.calls_count || 0)).toLocaleString() + ' backed-up messages and calls by number, direction, or call duration.';
+    document.getElementById('anBody').style.display = '';
+    renderChart();
+    renderRows();
+  } catch (err) {
+    document.getElementById('anSummary').innerText = 'Failed to load analytics: ' + err;
+  }
 })();
 </script>
 </body>
@@ -3588,24 +4280,41 @@ CARVE_HTML = """<!DOCTYPE html>
 <style>
 """ + _UI_CSS + """
 .cv-layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:20px;align-items:start}
-.cv-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow-sm)}
+.cv-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow-sm);min-width:0}
 .dropzone{
   display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
   padding:42px 24px;border:1.5px dashed var(--border-strong);border-radius:var(--radius-md);
   background:var(--bg-subtle);cursor:pointer;transition:border-color .15s,background-color .15s;
 }
 .dropzone:hover,.dropzone.drag{border-color:var(--text);background:var(--surface-hover)}
+.dropzone.has-file{border-style:solid}
 .dz-icon{
   width:46px;height:46px;border-radius:var(--radius-md);border:1px solid var(--border);
   background:var(--surface);display:flex;align-items:center;justify-content:center;margin-bottom:12px;color:var(--text);
 }
 .dz-title{font-size:.92rem;font-weight:600;color:var(--text)}
 .dz-sub{font-size:.78rem;color:var(--text-muted);margin-top:4px}
-.dz-file{margin-top:12px;font-family:var(--font-mono);font-size:.76rem;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:4px 12px;display:none}
-.sig-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.dz-file{
+  display:none;align-items:center;gap:8px;margin-top:14px;max-width:100%;
+  font-family:var(--font-mono);font-size:.76rem;color:var(--text);
+  background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:4px 6px 4px 12px;
+}
+.dz-file.show{display:inline-flex}
+.dz-file span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dz-clear{
+  width:20px;height:20px;border-radius:50%;border:none;background:var(--bg-muted);color:var(--text-secondary);
+  cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:.8rem;line-height:1;
+}
+.dz-clear:hover{background:var(--border-strong);color:var(--text)}
+.cv-actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px}
+.sig-row{display:flex;gap:8px;flex-wrap:wrap}
 .sig-pill{font-family:var(--font-mono);font-size:.7rem;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary)}
-.cv-bar{height:4px;border-radius:999px;background:var(--bg-muted);overflow:hidden;margin-top:14px;display:none}
-.cv-bar-fill{height:100%;width:40%;background:var(--text);animation:cvSlide 1.2s ease-in-out infinite}
+.cv-progress{display:none;margin-top:16px}
+.cv-progress.show{display:block}
+.cv-prog-top{display:flex;justify-content:space-between;gap:10px;font-size:.76rem;color:var(--text-secondary);margin-bottom:6px}
+.cv-bar{height:6px;border-radius:999px;background:var(--bg-muted);overflow:hidden}
+.cv-bar-fill{height:100%;width:0;background:var(--text);border-radius:999px;transition:width .15s}
+.cv-bar.indet .cv-bar-fill{width:40%;animation:cvSlide 1.2s ease-in-out infinite}
 @keyframes cvSlide{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
 .step-list{display:flex;flex-direction:column;gap:12px;margin-top:10px}
 .step-item{display:flex;gap:10px;align-items:flex-start;font-size:.8rem;color:var(--text-secondary);line-height:1.45}
@@ -3613,14 +4322,28 @@ CARVE_HTML = """<!DOCTYPE html>
   width:22px;height:22px;border-radius:50%;background:var(--bg-muted);border:1px solid var(--border);
   display:flex;align-items:center;justify-content:center;font-size:.7rem;font-weight:700;color:var(--text);flex-shrink:0;
 }
-.cv-result{margin-top:18px;display:none}
+.cv-result{margin-top:20px;padding-top:20px;border-top:1px solid var(--border);display:none}
+.cv-result.show{display:block}
 .cv-banner{
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;
   padding:12px 14px;border-radius:var(--radius-md);border:1px solid rgba(5,150,105,.35);
-  background:rgba(5,150,105,.08);color:#059669;font-size:.84rem;font-weight:600;margin-bottom:12px;
+  background:rgba(5,150,105,.08);color:#059669;font-size:.84rem;font-weight:600;margin-bottom:14px;
 }
 .cv-banner.err{border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.08);color:#dc2626}
+.cv-banner.info{border-color:var(--border-strong);background:var(--bg-subtle);color:var(--text-secondary)}
+.cv-sum{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.cv-k{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-subtle);padding:10px 12px}
+.cv-k .l{font-size:.67rem;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)}
+.cv-k .v{font-size:1.2rem;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.cv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.cv-item{border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden;background:var(--bg-subtle);display:flex;flex-direction:column}
+.cv-item a.th{display:block;background:var(--bg-muted)}
+.cv-item img{width:100%;height:112px;object-fit:cover;display:block}
+.cv-item .m{padding:8px 10px;font-size:.7rem;color:var(--text-muted);display:flex;flex-direction:column;gap:2px}
+.cv-item .m b{font-size:.72rem;font-weight:600;color:var(--text);font-family:var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv-tip{margin-top:16px;padding:10px 12px;border-radius:var(--radius-sm);background:var(--bg-subtle);border:1px solid var(--border);font-size:.74rem;color:var(--text-muted);line-height:1.5}
 @media(max-width:960px){.cv-layout{grid-template-columns:1fr}}
+@media(max-width:560px){.cv-sum{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body>
@@ -3644,7 +4367,7 @@ CARVE_HTML = """<!DOCTYPE html>
       <div class="page-head">
         <div>
           <h1>Raw Storage / SD Image Carver</h1>
-          <p>Scan binary disk images or raw dumps for deleted JPEG &amp; PNG file signatures and save recovered artifacts with SHA-256 verification.</p>
+          <p>Scan binary disk images or raw dumps for deleted JPEG &amp; PNG files. Every candidate is structure-checked, hashed with SHA-256 and saved to your vault.</p>
         </div>
       </div>
 
@@ -3656,93 +4379,395 @@ CARVE_HTML = """<!DOCTYPE html>
                 <svg class="icon" style="width:22px;height:22px" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
               </div>
               <div class="dz-title">Choose a raw image or drag &amp; drop it here</div>
-              <div class="dz-sub">Supports .img, .dd, .raw, .bin binary dumps · Max 150 MB per scan</div>
-              <div id="dzFile" class="dz-file"></div>
-              <input id="carveFile" type="file" name="file" required style="display:none" onchange="onFilePicked(this.files[0])">
+              <div class="dz-sub">Any binary dump (.img, .dd, .raw, .bin, .iso) · up to """ + str(MAX_FILE_MB) + """ MB per scan</div>
+              <div id="dzFile" class="dz-file"><span id="dzName"></span><button type="button" class="dz-clear" onclick="clearFile(event)" aria-label="Remove file">&times;</button></div>
+              <input id="carveFile" type="file" name="file" style="display:none" onchange="onFilePicked(this.files[0])">
             </label>
 
-            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px">
-              <div class="sig-row" style="margin-top:0">
-                <span class="sig-pill">JPEG · FF D8 FF → FF D9</span>
-                <span class="sig-pill">PNG · 89 50 4E 47 → IEND</span>
+            <div class="cv-actions">
+              <div class="sig-row">
+                <span class="sig-pill">JPEG · FF D8 FF</span>
+                <span class="sig-pill">PNG · 89 50 4E 47</span>
               </div>
-              <button id="carveBtn" type="submit" class="btn btn-primary" style="height:38px;padding:0 18px">
+              <button id="carveBtn" type="submit" class="btn btn-primary" style="height:38px;padding:0 18px" disabled>
                 <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
                 <span>Start File Carving</span>
               </button>
             </div>
           </form>
 
-          <div id="cvBar" class="cv-bar"><div class="cv-bar-fill"></div></div>
+          <div id="cvProgress" class="cv-progress">
+            <div class="cv-prog-top"><span id="cvStage">Uploading…</span><span id="cvPct" class="tabular"></span></div>
+            <div id="cvBar" class="cv-bar"><div id="cvFill" class="cv-bar-fill"></div></div>
+          </div>
 
           <div id="carveOut" class="cv-result"></div>
         </section>
 
         <aside class="cv-panel">
           <div style="font-size:.9rem;font-weight:600;color:var(--text);margin-bottom:4px">How Signature Carving Works</div>
-          <p style="font-size:.78rem;color:var(--text-muted);line-height:1.45">Bypasses the filesystem table to recover intact media blocks directly from raw bytes.</p>
+          <p style="font-size:.78rem;color:var(--text-muted);line-height:1.45">Bypasses the filesystem table to recover intact media directly from raw bytes.</p>
           <div class="step-list">
-            <div class="step-item"><span class="step-num">1</span><div><strong>Binary Scan:</strong> Reads the uploaded dump and locates embedded JPEG &amp; PNG headers and footers.</div></div>
-            <div class="step-item"><span class="step-num">2</span><div><strong>Integrity Hash:</strong> Computes a SHA-256 digest for each carved artifact and skips duplicates already in your vault.</div></div>
-            <div class="step-item"><span class="step-num">3</span><div><strong>Vault Storage:</strong> Saves recovered photos into <code>recovery/photos/</code> and logs them to your audit CSV &amp; manifest.</div></div>
+            <div class="step-item"><span class="step-num">1</span><div><strong>Binary scan:</strong> streams the dump and finds JPEG &amp; PNG headers, then walks each file's internal structure to find its true end.</div></div>
+            <div class="step-item"><span class="step-num">2</span><div><strong>Integrity hash:</strong> computes SHA-256 for every carved file and skips duplicates already in your vault.</div></div>
+            <div class="step-item"><span class="step-num">3</span><div><strong>Vault storage:</strong> saves photos into <code>recovery/photos/</code> and logs them to your audit CSV &amp; manifest.</div></div>
           </div>
+          <div class="cv-tip">Tip: no dump file? Use <a href="/recover" style="text-decoration:underline">Deep Recovery</a> to scan a USB-connected phone directly over ADB.</div>
         </aside>
       </div>
     </main>
   </div>
 </div>
+<div id="pvToast" class="toast"></div>
 <script>
 """ + _UI_SCRIPT + """
+const MAX_MB = """ + str(MAX_FILE_MB) + """;
 function escHtml(s){
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
-function onFilePicked(f){
-  const el = document.getElementById('dzFile');
-  if (!f) { el.style.display = 'none'; return; }
-  el.style.display = 'inline-block';
-  el.innerText = f.name + ' · ' + (f.size / 1048576).toFixed(2) + ' MB';
-}
+function fmtMb(b){ return (b / 1048576).toFixed(b < 10485760 ? 2 : 1) + ' MB'; }
+const fileInput = document.getElementById('carveFile');
 const dz = document.getElementById('dropzone');
+const startBtn = document.getElementById('carveBtn');
+
+function onFilePicked(f){
+  const chip = document.getElementById('dzFile');
+  if (!f) { chip.classList.remove('show'); dz.classList.remove('has-file'); startBtn.disabled = true; return; }
+  document.getElementById('dzName').innerText = f.name + ' · ' + fmtMb(f.size);
+  chip.classList.add('show');
+  dz.classList.add('has-file');
+  startBtn.disabled = false;
+}
+function clearFile(e){
+  e.preventDefault(); e.stopPropagation();
+  fileInput.value = '';
+  onFilePicked(null);
+}
 ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
 ['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
 dz.addEventListener('drop', e => {
   const f = e.dataTransfer.files[0];
-  if (f) {
-    document.getElementById('carveFile').files = e.dataTransfer.files;
-    onFilePicked(f);
-  }
+  if (f) { fileInput.files = e.dataTransfer.files; onFilePicked(f); }
 });
-async function runCarve(e){
-  e.preventDefault();
+
+function showResult(html){
   const out = document.getElementById('carveOut');
-  const bar = document.getElementById('cvBar');
-  const btn = document.getElementById('carveBtn');
-  out.style.display = 'block';
-  bar.style.display = 'block';
-  btn.disabled = true;
-  out.innerHTML = '<div style="font-size:.82rem;color:var(--text-secondary)">Scanning binary signatures (JPEG / PNG)…</div>';
-  try {
-    const fd = new FormData(document.getElementById('carveForm'));
-    const res = await fetch('/api/carve', {method: 'POST', body: fd});
-    const d = await res.json();
-    if (!d.ok) {
-      out.innerHTML = '<div class="cv-banner err">Error: ' + escHtml(d.error || 'Carving failed') + '</div>';
+  out.innerHTML = html;
+  out.classList.add('show');
+}
+function setProgress(stage, pct, indet){
+  document.getElementById('cvProgress').classList.add('show');
+  document.getElementById('cvStage').innerText = stage;
+  document.getElementById('cvPct').innerText = (pct == null) ? '' : pct + '%';
+  document.getElementById('cvBar').classList.toggle('indet', !!indet);
+  if (pct != null) document.getElementById('cvFill').style.width = pct + '%';
+}
+function finishRun(){
+  document.getElementById('cvProgress').classList.remove('show');
+  startBtn.disabled = !fileInput.files.length;
+}
+
+function renderCarved(d){
+  const n = d.count || 0;
+  let html;
+  if (n) {
+    html = '<div class="cv-banner"><span>Carved ' + n + ' new file' + (n === 1 ? '' : 's') + ' into recovery/photos/</span>' +
+      '<a class="btn btn-primary btn-sm" href="/viewer?category=recovery/photos">Open Recovery Viewer →</a></div>';
+  } else if (d.duplicates) {
+    html = '<div class="cv-banner info">Every file found (' + d.duplicates + ') is already in your vault — nothing new to save.</div>';
+  } else {
+    html = '<div class="cv-banner info">No complete JPEG or PNG files were found in this image. Data may be overwritten, encrypted, or stored in a different format.</div>';
+  }
+  const jpg = (d.carved || []).filter(c => c.type === 'jpg').length;
+  const png = (d.carved || []).filter(c => c.type === 'png').length;
+  html += '<div class="cv-sum">' +
+    '<div class="cv-k"><div class="l">Scanned</div><div class="v">' + escHtml(d.scanned_mb) + ' MB</div></div>' +
+    '<div class="cv-k"><div class="l">New files</div><div class="v">' + n + '</div></div>' +
+    '<div class="cv-k"><div class="l">JPEG · PNG</div><div class="v">' + jpg + ' · ' + png + '</div></div>' +
+    '<div class="cv-k"><div class="l">Duplicates</div><div class="v">' + (d.duplicates || 0) + '</div></div></div>';
+  if (d.limit_reached) html += '<div class="cv-banner info">Stopped at the 250-file limit — run the scan again to continue with a smaller dump.</div>';
+  if (n) {
+    html += '<div class="cv-grid">' + d.carved.map(function(c){
+      const thumb = '/api/exif/thumb/recovery/photos/' + encodeURIComponent(c.name);
+      return '<div class="cv-item"><a class="th" href="' + escHtml(c.url) + '" target="_blank" rel="noopener"><img loading="lazy" alt="" src="' + escHtml(thumb) + '"></a>' +
+        '<div class="m"><b title="' + escHtml(c.name) + '">' + escHtml(c.name) + '</b>' +
+        '<span>' + c.type.toUpperCase() + ' · ' + c.size_kb + ' KB · @0x' + c.offset.toString(16) + '</span>' +
+        '<span class="mono" title="' + escHtml(c.sha256) + '">' + escHtml((c.sha256 || '').slice(0, 14)) + '…</span></div></div>';
+    }).join('') + '</div>';
+  }
+  showResult(html);
+}
+
+function runCarve(e){
+  e.preventDefault();
+  const f = fileInput.files[0];
+  if (!f) { showToast('Choose a raw image first.'); return; }
+  if (f.size > MAX_MB * 1048576) {
+    showResult('<div class="cv-banner err">File is ' + fmtMb(f.size) + ' — the limit is ' + MAX_MB + ' MB per scan. Split the dump (e.g. with dd) and scan the parts.</div>');
+    return;
+  }
+  startBtn.disabled = true;
+  document.getElementById('carveOut').classList.remove('show');
+  setProgress('Uploading ' + f.name + '…', 0, false);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/carve');
+  xhr.upload.onprogress = function(ev){
+    if (ev.lengthComputable) setProgress('Uploading ' + f.name + '…', Math.min(99, Math.round(ev.loaded / ev.total * 100)), false);
+  };
+  xhr.upload.onload = function(){ setProgress('Scanning for JPEG / PNG signatures…', null, true); };
+  xhr.onerror = function(){ finishRun(); showResult('<div class="cv-banner err">Upload failed — check your connection and try again.</div>'); };
+  xhr.onload = function(){
+    finishRun();
+    let d = null;
+    try { d = JSON.parse(xhr.responseText); } catch (err) {}
+    if (!d || !d.ok) {
+      showResult('<div class="cv-banner err">' + escHtml((d && d.error) || ('Carving failed (HTTP ' + xhr.status + ')')) + '</div>');
       return;
     }
-    let html = '<div class="cv-banner"><span>Carved ' + d.count + ' unique file(s) into recovery/photos/</span><a class="btn btn-primary btn-sm" href="/viewer?category=recovery/photos">Open Recovery Viewer →</a></div>';
-    if (d.carved && d.carved.length) {
-      html += '<div style="overflow-x:auto"><table class="data-table"><thead><tr><th>File</th><th>Size</th><th>SHA-256</th></tr></thead><tbody>' +
-        d.carved.map(c => '<tr><td class="mono">' + escHtml(c.name) + '</td><td class="tabular">' + c.size_kb + ' KB</td><td class="mono">' + escHtml((c.sha256 || '').slice(0, 16)) + '…</td></tr>').join('') +
-        '</tbody></table></div>';
-    }
-    out.innerHTML = html;
-  } catch (err) {
-    out.innerHTML = '<div class="cv-banner err">Upload failed: ' + escHtml(String(err)) + '</div>';
-  } finally {
-    bar.style.display = 'none';
-    btn.disabled = false;
-  }
+    renderCarved(d);
+  };
+  const fd = new FormData();
+  fd.append('file', f);
+  xhr.send(fd);
 }
+</script>
+</body>
+</html>"""
+
+FORENSICS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>Forensics &amp; Multi-Device · PixelVault</title>
+<style>
+""" + _UI_CSS + """
+.fx-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.fx-tab{padding:8px 14px;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--surface);color:var(--text-secondary);font-size:.82rem;font-weight:600;cursor:pointer}
+.fx-tab.active{background:var(--text);color:var(--surface);border-color:var(--text)}
+.fx-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow-sm);margin-bottom:16px}
+.fx-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:12px 0}
+.fx-kpi{background:var(--bg-subtle);border:1px solid var(--border);border-radius:var(--radius-md);padding:12px 14px}
+.fx-kpi .k{font-size:.7rem;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted);font-weight:600}
+.fx-kpi .v{font-size:1.25rem;font-weight:700;color:var(--text);margin-top:2px}
+.fx-kpi.good .v{color:#059669}.fx-kpi.bad .v{color:#dc2626}.fx-kpi.warn .v{color:#d97706}
+.fx-tbl{width:100%;border-collapse:collapse;font-size:.8rem;margin-top:10px}
+.fx-tbl th{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);font-size:.7rem;text-transform:uppercase;color:var(--text-muted)}
+.fx-tbl td{padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+.badge-ok{background:rgba(5,150,105,.12);color:#059669;padding:2px 8px;border-radius:999px;font-weight:700;font-size:.72rem}
+.badge-bad{background:rgba(220,38,38,.12);color:#dc2626;padding:2px 8px;border-radius:999px;font-weight:700;font-size:.72rem}
+.badge-warn{background:rgba(217,119,6,.14);color:#b45309;padding:2px 8px;border-radius:999px;font-weight:700;font-size:.72rem}
+.fx-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.fx-inp{height:36px;border:1px solid var(--border);border-radius:var(--radius-md);padding:0 10px;background:var(--bg-subtle);color:var(--text);font-size:.82rem}
+@media(max-width:900px){.fx-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Forensics &amp; Multi-Device</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-primary" href="/report/pdf">Export PDF Report</a>
+      </div>
+    </header>
+    <main class="app-content">
+      <div class="page-head">
+        <div>
+          <h1>Forensics, Incremental &amp; Multi-Device Suite</h1>
+          <p>Smart incremental backups with versioning &amp; resume checkpoints, live SHA-256 tamper detection, automated forensic reports, and multi-device comparison &amp; deduplication.</p>
+        </div>
+      </div>
+
+      <div class="fx-tabs">
+        <button type="button" class="fx-tab active" onclick="fxTab('inc', this)">Incremental &amp; Versions</button>
+        <button type="button" class="fx-tab" onclick="fxTab('int', this)">Evidence Integrity</button>
+        <button type="button" class="fx-tab" onclick="fxTab('rep', this)">Forensic Report</button>
+        <button type="button" class="fx-tab" onclick="fxTab('dev', this)">Multi-Device Manager</button>
+      </div>
+
+      <!-- TAB 1: INCREMENTAL -->
+      <section id="pane-inc" class="fx-panel">
+        <div style="font-weight:700;font-size:.95rem">Incremental Backup State &amp; Resume Checkpoint</div>
+        <div id="incSummary" class="fx-kpis"></div>
+        <div style="font-weight:700;font-size:.9rem;margin-top:16px">File Version History</div>
+        <div id="incVersions" style="font-size:.82rem;color:var(--text-muted);margin-top:6px">Loading…</div>
+      </section>
+
+      <!-- TAB 2: INTEGRITY -->
+      <section id="pane-int" class="fx-panel" style="display:none">
+        <div class="fx-row" style="justify-content:space-between">
+          <div>
+            <div style="font-weight:700;font-size:.95rem">SHA-256 Evidence Integrity &amp; Tamper Detection</div>
+            <div style="font-size:.78rem;color:var(--text-muted)">Re-hashes every file on disk against the recorded manifest to detect tampering, missing files, or untracked additions.</div>
+          </div>
+          <div class="fx-row">
+            <a class="btn btn-secondary btn-sm" href="/api/integrity/manifest?format=json" target="_blank">Manifest JSON</a>
+            <a class="btn btn-secondary btn-sm" href="/api/integrity/manifest?format=csv">Manifest CSV</a>
+            <button type="button" class="btn btn-primary btn-sm" onclick="runVerify()">Run Tamper Check</button>
+          </div>
+        </div>
+        <div id="intKpis" class="fx-kpis"></div>
+        <div id="intTable" style="overflow-x:auto"></div>
+      </section>
+
+      <!-- TAB 3: REPORT -->
+      <section id="pane-rep" class="fx-panel" style="display:none">
+        <div class="fx-row" style="justify-content:space-between">
+          <div>
+            <div style="font-weight:700;font-size:.95rem">Automated Forensic Report Preview</div>
+            <div style="font-size:.78rem;color:var(--text-muted)">Device identification, Android build, acquisition window, hash verification, and failed/skipped items.</div>
+          </div>
+          <a class="btn btn-primary btn-sm" href="/report/pdf">Download PDF Report</a>
+        </div>
+        <div id="repBody" style="margin-top:12px">Loading…</div>
+      </section>
+
+      <!-- TAB 4: MULTI-DEVICE -->
+      <section id="pane-dev" class="fx-panel" style="display:none">
+        <div style="font-weight:700;font-size:.95rem">Registered Device Profiles</div>
+        <form class="fx-row" style="margin-top:10px" onsubmit="addDevice(event)">
+          <input id="dId" class="fx-inp" placeholder="Device ID (e.g. pixel7pro)" required>
+          <input id="dLabel" class="fx-inp" placeholder="Label (e.g. Personal Pixel 7)">
+          <input id="dModel" class="fx-inp" placeholder="Model">
+          <input id="dVer" class="fx-inp" placeholder="Android Ver" style="width:110px">
+          <button type="submit" class="btn btn-primary btn-sm">Add Profile</button>
+        </form>
+        <div id="devTable" style="overflow-x:auto"></div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:18px 0">
+        <div class="fx-row">
+          <strong style="font-size:.88rem">Compare Two Backups:</strong>
+          <select id="cmpA" class="fx-inp"></select>
+          <span>vs</span>
+          <select id="cmpB" class="fx-inp"></select>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="runCompare()">Compare</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="runDupes()">Find Cross-Device Duplicates</button>
+        </div>
+        <div id="cmpOut" style="margin-top:12px"></div>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+""" + _UI_SCRIPT + """
+function fxTab(id, btn){
+  document.querySelectorAll('.fx-tab').forEach(b => b.classList.toggle('active', b === btn));
+  ['inc','int','rep','dev'].forEach(k => document.getElementById('pane-' + k).style.display = (k === id) ? 'block' : 'none');
+  if(id === 'inc') loadInc();
+  if(id === 'rep') loadRep();
+  if(id === 'dev') loadDevs();
+}
+
+async function loadInc(){
+  const [cpRes, vRes] = await Promise.all([fetch('/api/backup/checkpoint'), fetch('/api/backup/versions')]);
+  const cp = await cpRes.json(); const vj = await vRes.json();
+  const c = cp.checkpoint || {};
+  document.getElementById('incSummary').innerHTML =
+    '<div class="fx-kpi"><div class="k">Tracked Files</div><div class="v">' + (cp.tracked_files||0) + '</div></div>' +
+    '<div class="fx-kpi"><div class="k">Checkpoint Status</div><div class="v" style="font-size:1rem">' + (c.status||'idle') + '</div></div>' +
+    '<div class="fx-kpi good"><div class="k">Completed Paths</div><div class="v">' + ((c.completed_paths||[]).length) + '</div></div>' +
+    '<div class="fx-kpi warn"><div class="k">Pending (Resume)</div><div class="v">' + ((c.pending_paths||[]).length) + '</div></div>';
+  const rows = vj.versions || [];
+  if(!rows.length){ document.getElementById('incVersions').innerHTML = 'No modified files with multiple versions yet.'; return; }
+  document.getElementById('incVersions').innerHTML = '<table class="fx-tbl"><thead><tr><th>Original Path</th><th>Current Version</th><th>Previous Copies</th><th>Updated</th></tr></thead><tbody>' +
+    rows.map(r => '<tr><td class="mono">' + r.orig_path + '</td><td>v' + r.current_version + '</td><td>' + r.previous_versions.length + ' archived</td><td>' + (r.updated_at||'-') + '</td></tr>').join('') + '</tbody></table>';
+}
+
+async function runVerify(){
+  document.getElementById('intTable').innerHTML = '<p style="font-size:.82rem;color:var(--text-muted)">Re-hashing files on disk…</p>';
+  const res = await fetch('/api/integrity/verify', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const j = await res.json();
+  const s = j.summary || {};
+  document.getElementById('intKpis').innerHTML =
+    '<div class="fx-kpi good"><div class="k">Intact</div><div class="v">' + (s.intact||0) + '</div></div>' +
+    '<div class="fx-kpi bad"><div class="k">Tampered</div><div class="v">' + (s.tampered||0) + '</div></div>' +
+    '<div class="fx-kpi bad"><div class="k">Missing</div><div class="v">' + (s.missing||0) + '</div></div>' +
+    '<div class="fx-kpi warn"><div class="k">Untracked</div><div class="v">' + (s.untracked||0) + '</div></div>';
+  const items = j.results || [];
+  if(!items.length){ document.getElementById('intTable').innerHTML = '<p style="font-size:.82rem;color:var(--text-muted)">No files in vault yet.</p>'; return; }
+  document.getElementById('intTable').innerHTML = '<table class="fx-tbl"><thead><tr><th>Status</th><th>Path</th><th>Size</th><th>SHA-256</th></tr></thead><tbody>' +
+    items.slice(0, 200).map(r => {
+      const cls = r.status === 'INTACT' ? 'badge-ok' : (r.status === 'UNTRACKED' ? 'badge-warn' : 'badge-bad');
+      return '<tr><td><span class="' + cls + '">' + r.status + '</span></td><td class="mono">' + r.path + '</td><td>' + Math.round((r.size_bytes||0)/1024) + ' KB</td><td class="mono" style="font-size:.72rem">' + (r.actual_sha256||r.expected_sha256||'-').slice(0,24) + '…</td></tr>';
+    }).join('') + '</tbody></table>';
+}
+
+async function loadRep(){
+  const res = await fetch('/api/forensic-report/data');
+  const j = await res.json();
+  const r = j.report || {}; const d = r.device || {}; const w = r.acquisition_window || {}; const it = r.integrity || {};
+  document.getElementById('repBody').innerHTML =
+    '<table class="fx-tbl"><tbody>' +
+    '<tr><th style="width:200px">Device</th><td>' + (d.manufacturer||'') + ' ' + (d.model||'Unknown') + ' (Serial: ' + (d.serial||'N/A') + ')</td></tr>' +
+    '<tr><th>Android / Build</th><td>Android ' + (d.android_version||'N/A') + ' · API ' + (d.api_level||'N/A') + ' · Build ' + (d.build_id||'N/A') + ' · Patch ' + (d.security_patch||'N/A') + '</td></tr>' +
+    '<tr><th>Acquisition Window</th><td>' + (w.start||'N/A') + ' → ' + (w.end||'N/A') + '</td></tr>' +
+    '<tr><th>Totals</th><td>' + ((r.totals||{}).files||0) + ' files · ' + ((r.totals||{}).size_mb||0) + ' MB · ' + (r.versions_tracked||0) + ' versioned paths</td></tr>' +
+    '<tr><th>Hash Verification</th><td>Intact: ' + (it.intact||0) + ' · Tampered: ' + (it.tampered||0) + ' · Missing: ' + (it.missing||0) + ' · Untracked: ' + (it.untracked||0) + '</td></tr>' +
+    '<tr><th>Failed / Skipped</th><td>Failed: ' + ((r.failed_items||[]).length) + ' · Skipped: ' + ((r.skipped_items||[]).length) + '</td></tr>' +
+    '</tbody></table>';
+}
+
+async function loadDevs(){
+  const res = await fetch('/api/devices');
+  const j = await res.json();
+  const devs = j.devices || [];
+  document.getElementById('devTable').innerHTML = '<table class="fx-tbl"><thead><tr><th>Device ID</th><th>Label</th><th>Model</th><th>Android</th><th>Files</th><th>Size</th></tr></thead><tbody>' +
+    devs.map(d => '<tr><td class="mono">' + d.device_id + '</td><td>' + d.label + '</td><td>' + (d.model||'-') + '</td><td>' + (d.android_version||'-') + '</td><td>' + d.file_count + '</td><td>' + d.size_mb + ' MB</td></tr>').join('') + '</tbody></table>';
+  const opts = devs.map(d => '<option value="' + d.device_id + '">' + d.label + ' (' + d.device_id + ')</option>').join('');
+  document.getElementById('cmpA').innerHTML = opts;
+  document.getElementById('cmpB').innerHTML = opts;
+  if(devs.length > 1) document.getElementById('cmpB').selectedIndex = 1;
+}
+
+async function addDevice(e){
+  e.preventDefault();
+  const res = await fetch('/api/devices', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    device_id: document.getElementById('dId').value,
+    label: document.getElementById('dLabel').value,
+    model: document.getElementById('dModel').value,
+    android_version: document.getElementById('dVer').value,
+  })});
+  const j = await res.json();
+  if(!j.ok){ alert(j.error || 'Failed'); return; }
+  e.target.reset();
+  loadDevs();
+}
+
+async function runCompare(){
+  const a = document.getElementById('cmpA').value;
+  const b = document.getElementById('cmpB').value;
+  const res = await fetch('/api/devices/compare?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b));
+  const j = await res.json();
+  const t = j.totals || {};
+  document.getElementById('cmpOut').innerHTML =
+    '<div class="fx-kpis">' +
+    '<div class="fx-kpi"><div class="k">' + a + ' Files</div><div class="v">' + t.a_files + '</div></div>' +
+    '<div class="fx-kpi"><div class="k">' + b + ' Files</div><div class="v">' + t.b_files + '</div></div>' +
+    '<div class="fx-kpi good"><div class="k">Shared</div><div class="v">' + t.shared + '</div></div>' +
+    '<div class="fx-kpi warn"><div class="k">Only A / Only B</div><div class="v">' + t.only_in_a + ' / ' + t.only_in_b + '</div></div>' +
+    '</div>';
+}
+
+async function runDupes(){
+  const res = await fetch('/api/devices/duplicates');
+  const j = await res.json();
+  if(!j.duplicate_groups){ document.getElementById('cmpOut').innerHTML = '<p style="font-size:.82rem;color:var(--text-muted)">No duplicate files found across devices.</p>'; return; }
+  document.getElementById('cmpOut').innerHTML =
+    '<p style="font-size:.82rem"><strong>' + j.duplicate_groups + '</strong> duplicate group(s), <strong>' + j.total_redundant_copies + '</strong> redundant copies (~' + j.wasted_mb + ' MB wasted).</p>' +
+    '<table class="fx-tbl"><thead><tr><th>SHA-256</th><th>Size</th><th>Copies</th><th>Locations</th></tr></thead><tbody>' +
+    j.groups.slice(0, 50).map(g => '<tr><td class="mono">' + g.sha256.slice(0,16) + '…</td><td>' + g.size_kb + ' KB</td><td>' + g.copies + '</td><td class="mono">' + g.locations.map(l => l.device_id + ':' + l.path).join('<br>') + '</td></tr>').join('') +
+    '</tbody></table>';
+}
+
+loadInc();
 </script>
 </body>
 </html>"""
@@ -4596,6 +5621,620 @@ setInterval(pollAdbStatus, 2000);
 </script>
 </body>
 </html>"""
+
+RECOVER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+""" + _UI_HEAD + """
+<title>Deep Recovery · PixelVault</title>
+<style>
+""" + _UI_CSS + """
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px}
+.page-head h1{font-size:1.5rem;font-weight:600;letter-spacing:-0.025em}
+.page-head p{font-size:.84rem;color:var(--text-secondary);margin-top:3px;max-width:820px}
+.sync-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;border:1px solid var(--border);background:var(--bg-subtle);font-size:.74rem;color:var(--text-secondary)}
+
+.rc-layout{display:grid;grid-template-columns:minmax(0,1fr) 390px;gap:20px;align-items:start}
+.rc-col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.rc-sticky{position:sticky;top:76px;display:flex;flex-direction:column;gap:16px}
+.rc-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow-sm)}
+.rc-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.rc-title{display:flex;align-items:center;gap:8px;font-size:.9rem;font-weight:600;letter-spacing:-0.01em}
+.rc-sub{font-size:.76rem;color:var(--text-muted)}
+
+/* Device card (same look as ADB page) */
+.dev-empty{display:flex;gap:14px;align-items:flex-start;padding:16px;border:1px dashed var(--border-strong);border-radius:var(--radius-md);background:var(--bg-subtle)}
+.dev-empty-icon{width:38px;height:38px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--surface);display:flex;align-items:center;justify-content:center;flex-shrink:0;color:var(--text-secondary)}
+.dev-empty h4{font-size:.86rem;font-weight:600;margin-bottom:3px}
+.dev-empty p{font-size:.78rem;color:var(--text-muted);line-height:1.5}
+.dev-list{display:flex;flex-direction:column;gap:8px}
+.dev-card{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-subtle);cursor:pointer;transition:border-color .15s,background-color .15s}
+.dev-card:hover{border-color:var(--border-strong)}
+.dev-card.selected{border-color:var(--text);background:var(--surface)}
+.dev-card-l{display:flex;align-items:center;gap:12px;min-width:0}
+.dev-radio{width:16px;height:16px;accent-color:var(--text);cursor:pointer;flex-shrink:0}
+.dev-icon{width:36px;height:36px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--surface);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.dev-name{font-size:.86rem;font-weight:600}
+.dev-serial{font-family:var(--font-mono);font-size:.72rem;color:var(--text-muted);margin-top:1px}
+.dev-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.72rem;font-weight:600;border:1px solid var(--border);background:var(--surface);color:var(--text-secondary)}
+.dev-badge.ok{color:#059669;border-color:rgba(5,150,105,.35);background:rgba(5,150,105,.08)}
+.dev-badge.warn{color:#d97706;border-color:rgba(217,119,6,.35);background:rgba(217,119,6,.08)}
+.dev-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+
+/* Scan options */
+.rc-modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.rc-mode{display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-subtle);cursor:pointer;transition:border-color .14s,background-color .14s}
+.rc-mode:hover{border-color:var(--border-strong)}
+.rc-mode:has(input:checked){border-color:var(--text);background:var(--surface);box-shadow:0 0 0 1px var(--text) inset}
+.rc-mode input{margin-top:3px;accent-color:var(--text)}
+.rc-mode .ct{font-size:.84rem;font-weight:600}
+.rc-mode .cd{font-size:.73rem;color:var(--text-muted);margin-top:3px;line-height:1.45}
+.rc-raw{margin-top:12px;padding:12px 14px;border:1px dashed var(--border-strong);border-radius:var(--radius-md);background:var(--bg-subtle)}
+.rc-raw.off{opacity:.5;pointer-events:none}
+.rc-raw label{display:flex;align-items:center;gap:8px;font-size:.82rem;font-weight:600;cursor:pointer}
+.rc-raw select{margin-left:auto;height:28px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:.76rem;padding:0 8px}
+.rc-raw p{font-size:.73rem;color:var(--text-muted);margin-top:6px;line-height:1.5}
+.rc-sources{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin-top:14px}
+.rc-src{font-size:.73rem;color:var(--text-secondary);padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-subtle);line-height:1.4}
+.rc-src b{display:block;color:var(--text);font-size:.76rem;margin-bottom:2px}
+
+/* Run console */
+.run-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.run-status{display:inline-flex;align-items:center;gap:8px;font-size:.84rem;font-weight:600}
+.run-badge{font-family:var(--font-mono);font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.05em;padding:3px 8px;border-radius:999px;border:1px solid var(--border);background:var(--bg-muted);color:var(--text-secondary)}
+.run-badge.running{color:#059669;border-color:rgba(5,150,105,.35);background:rgba(5,150,105,.08)}
+.run-badge.done{color:#2563eb;border-color:rgba(37,99,235,.35);background:rgba(37,99,235,.08)}
+.run-badge.stopped{color:#d97706;border-color:rgba(217,119,6,.35);background:rgba(217,119,6,.08)}
+.run-badge.error{color:#dc2626;border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.08)}
+.run-bar{height:4px;border-radius:999px;background:var(--bg-muted);overflow:hidden;margin-bottom:14px}
+.run-bar-fill{height:100%;width:0%;background:var(--text);border-radius:999px;transition:width .25s ease}
+.run-bar.indeterminate .run-bar-fill{width:40%;animation:rcSlide 1.3s ease-in-out infinite}
+@keyframes rcSlide{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
+.kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.kpi{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-subtle);padding:10px 12px}
+.kpi-lbl{font-size:.69rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted);font-weight:600;display:flex;align-items:center;gap:6px}
+.kpi-val{font-size:1.35rem;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.cur-file{font-family:var(--font-mono);font-size:.72rem;color:var(--text-secondary);background:var(--bg-subtle);border:1px solid var(--border);border-radius:var(--radius-sm);padding:7px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:12px;min-height:30px;display:flex;align-items:center}
+.run-actions{display:flex;gap:8px}
+.run-actions .btn{flex:1;height:38px}
+.term{background:#09090b;color:#d4d4d8;border:1px solid #27272a;border-radius:var(--radius-md);overflow:hidden}
+.term-head{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#111113;border-bottom:1px solid #27272a;font-family:var(--font-mono);font-size:.7rem;color:#a1a1aa}
+.term-dots{display:flex;gap:5px}
+.term-dots span{width:8px;height:8px;border-radius:50%;background:#3f3f46}
+.term-body{padding:12px;font-family:var(--font-mono);font-size:.72rem;line-height:1.6;height:260px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+.ln-ok{color:#4ade80}.ln-err{color:#f87171}.ln-warn{color:#fbbf24}.ln-skip{color:#94a3b8}.ln-head{color:#60a5fa;font-weight:600}.ln-dim{color:#71717a}
+
+/* Recuva-style state colours */
+:root{--st-excellent:#10b981;--st-good:#38bdf8;--st-poor:#f59e0b;--st-unrecoverable:#ef4444}
+.st-dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex-shrink:0}
+.st-excellent{background:var(--st-excellent)}.st-good{background:var(--st-good)}.st-poor{background:var(--st-poor)}.st-unrecoverable{background:var(--st-unrecoverable)}
+
+/* Results */
+.rc-results{margin-top:20px}
+.rc-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.rc-toolbar .input{height:34px;min-width:200px;flex:1;max-width:320px}
+.rc-select{height:34px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:.8rem;padding:0 8px}
+.rc-chips{display:flex;gap:6px;flex-wrap:wrap}
+.rc-chip{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);font-size:.76rem;font-weight:500;color:var(--text-secondary);cursor:pointer;transition:border-color .12s,background-color .12s}
+.rc-chip:hover{border-color:var(--border-strong)}
+.rc-chip.active{border-color:var(--text);color:var(--text);background:var(--bg-muted);font-weight:600}
+.rc-chip .n{font-family:var(--font-mono);font-size:.7rem;color:var(--text-muted)}
+.rc-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto}
+.seg-ctrl{display:inline-flex;padding:2px;border-radius:var(--radius-sm);background:var(--bg-muted);border:1px solid var(--border)}
+.seg-btn{padding:4px 10px;border:none;background:transparent;color:var(--text-secondary);font-size:.76rem;font-weight:500;border-radius:4px;cursor:pointer}
+.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
+.rc-info{font-size:.76rem;color:var(--text-muted);margin:2px 0 12px}
+
+.rc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(188px,1fr));gap:12px}
+.rc-card{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden;transition:border-color .15s,box-shadow .15s}
+.rc-card:hover{border-color:var(--border-strong);box-shadow:var(--shadow-md)}
+.rc-card.sel{border-color:var(--text);box-shadow:0 0 0 1px var(--text) inset}
+.rc-card.done{opacity:.6}
+.rc-thumb{position:relative;height:130px;background:var(--bg-muted);display:flex;align-items:center;justify-content:center;color:var(--text-muted);cursor:pointer}
+.rc-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.rc-thumb svg.icon{width:30px;height:30px;stroke-width:1.4}
+.rc-chk{position:absolute;top:8px;left:8px;width:17px;height:17px;accent-color:var(--text);cursor:pointer;z-index:2}
+.rc-stbadge{position:absolute;top:8px;right:8px;z-index:2;display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;background:var(--surface);border:1px solid var(--border);font-size:.67rem;font-weight:600}
+.rc-body{padding:10px 12px 12px}
+.rc-name{font-size:.8rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rc-meta{font-size:.7rem;color:var(--text-muted);margin-top:3px;font-family:var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rc-src-tag{display:inline-block;margin-top:6px;font-size:.66rem;font-weight:600;padding:1px 7px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);border:1px solid var(--border)}
+.rc-ok{display:inline-block;margin-left:4px;font-size:.66rem;font-weight:600;color:#059669}
+.rc-table-wrap{border:1px solid var(--border);border-radius:var(--radius-md);overflow:auto;background:var(--surface)}
+.data-table td.name-cell{max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.data-table td.path-cell{max-width:340px;overflow:hidden;text-overflow:ellipsis;font-family:var(--font-mono);font-size:.72rem;color:var(--text-muted)}
+.rc-empty{padding:42px 20px;text-align:center;border:1px dashed var(--border-strong);border-radius:var(--radius-lg);color:var(--text-muted);font-size:.84rem;background:var(--bg-subtle)}
+.rc-more{display:flex;justify-content:center;margin-top:14px}
+
+/* Preview modal */
+.rc-modal-box{max-width:820px;width:100%;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:var(--shadow-lg);overflow:hidden;display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+.rc-stage{background:#000;display:flex;align-items:center;justify-content:center;min-height:320px;max-height:70vh}
+.rc-stage img,.rc-stage video{max-width:100%;max-height:70vh}
+.rc-side{padding:20px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.rc-side h3{font-size:.95rem;font-weight:600;word-break:break-all}
+.rc-kv{font-size:.76rem;color:var(--text-secondary);line-height:1.5}
+.rc-kv b{display:block;font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted);margin-top:8px}
+.rc-kv span{word-break:break-all}
+@media(max-width:1080px){.rc-layout{grid-template-columns:1fr}.rc-sticky{position:static}.rc-modal-box{grid-template-columns:1fr}}
+@media(max-width:560px){.rc-modes{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div id="sbBackdrop" class="sb-backdrop" onclick="toggleAppSidebar()"></div>
+<div class="app-shell">
+""" + _APP_SIDEBAR + """
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-secondary btn-icon sb-toggle" onclick="toggleAppSidebar()" aria-label="Toggle menu">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="3" x2="21" y1="6" y2="6"/><line x1="3" x2="21" y1="12" y2="12"/><line x1="3" x2="21" y1="18" y2="18"/></svg>
+        </button>
+        <div class="crumb"><span>PixelVault</span><span>/</span><strong>Deep Recovery</strong></div>
+      </div>
+      <div class="topbar-right">
+        """ + _THEME_BTN_HTML + """
+        <a class="btn btn-secondary" href="/viewer?category=recovery/photos">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          <span>Recovered Files</span>
+        </a>
+        <button type="button" class="btn btn-secondary" onclick="refreshDevices()">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span>Scan USB</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="app-content">
+      <div class="page-head">
+        <div>
+          <h1>Deep Recovery</h1>
+          <p>Recuva-style recovery of deleted photos, videos and files straight from the phone over USB ADB — no .img / .dd dump needed. Every result is validated and rated Excellent, Good, Poor or Unrecoverable before you recover it.</p>
+        </div>
+        <span class="sync-pill"><span class="pulse-dot"></span><span>ADB Direct Scan</span></span>
+      </div>
+
+      <div class="rc-layout">
+        <div class="rc-col">
+          <section class="rc-panel">
+            <div class="rc-head">
+              <div class="rc-title">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/></svg>
+                <span>Connected USB Device</span>
+              </div>
+              <span id="adbVer" class="rc-sub mono">Checking ADB…</span>
+            </div>
+            <div id="deviceArea"></div>
+          </section>
+
+          <section class="rc-panel">
+            <div class="rc-head">
+              <div class="rc-title">
+                <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <span>Scan Mode</span>
+              </div>
+            </div>
+            <div class="rc-modes">
+              <label class="rc-mode"><input type="radio" name="rcMode" value="quick" checked onchange="modeChanged()">
+                <div><div class="ct">Quick Scan</div><div class="cd">Gallery trash, recycle folders, thumbnail caches (thumbdata carving) and deleted-file records in the media index. Usually a few minutes.</div></div></label>
+              <label class="rc-mode"><input type="radio" name="rcMode" value="deep" onchange="modeChanged()">
+                <div><div class="ct">Deep Scan</div><div class="cd">Everything in Quick Scan plus app caches &amp; app media (Google Photos, Gallery, WhatsApp, Telegram…). Optional raw-storage carve on rooted phones.</div></div></label>
+            </div>
+            <div id="rcRawBox" class="rc-raw off">
+              <label><input type="checkbox" id="rcRaw"> <span>Raw storage carve — rooted devices only</span>
+                <select id="rcRawSize"><option value="2">First 2 GB</option><option value="8" selected>First 8 GB</option><option value="32">First 32 GB</option><option value="-1">Whole partition</option></select>
+              </label>
+              <p>Streams the userdata partition through <span class="mono">adb exec-out</span> and carves JPEG/PNG on the fly — nothing is written as an image file. Needs <span class="mono">su</span> or <span class="mono">adb root</span>; on phones with file-based encryption the raw blocks are encrypted and usually yield nothing. Non-rooted phones skip this step automatically.</p>
+            </div>
+            <div class="rc-sources">
+              <div class="rc-src"><b>Gallery trash</b>.trashed-* and .pending-* files (Android 11+ keeps them ~30 days)</div>
+              <div class="rc-src"><b>Recycle folders</b>.Trash, recycle, .deleted, .dustbin, LOST.DIR</div>
+              <div class="rc-src"><b>Thumbnail caches</b>.thumbdata / .thumbnails still hold thumbnails of deleted photos</div>
+              <div class="rc-src"><b>Media index</b>Names &amp; dates of files whose data is already gone</div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="rc-sticky">
+          <section class="rc-panel">
+            <div class="run-head">
+              <div class="run-status"><span class="pulse-dot" id="rcDot" style="display:none"></span><span id="rcPhase">Ready</span></div>
+              <span id="rcBadge" class="run-badge">Idle</span>
+            </div>
+            <div class="run-bar" id="rcBar"><div class="run-bar-fill" id="rcBarFill"></div></div>
+            <div class="kpi-grid">
+              <div class="kpi"><div class="kpi-lbl"><span class="st-dot st-excellent"></span>Excellent</div><div id="kExc" class="kpi-val">0</div></div>
+              <div class="kpi"><div class="kpi-lbl"><span class="st-dot st-good"></span>Good</div><div id="kGood" class="kpi-val">0</div></div>
+              <div class="kpi"><div class="kpi-lbl"><span class="st-dot st-poor"></span>Poor</div><div id="kPoor" class="kpi-val">0</div></div>
+              <div class="kpi"><div class="kpi-lbl"><span class="st-dot st-unrecoverable"></span>Unrecoverable</div><div id="kUnrec" class="kpi-val">0</div></div>
+            </div>
+            <div class="cur-file" id="rcCur">Waiting to start scan…</div>
+            <div class="run-actions">
+              <button type="button" id="rcStartBtn" class="btn btn-primary" onclick="startScan()">
+                <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span>Start Scan</span>
+              </button>
+              <button type="button" id="rcStopBtn" class="btn btn-secondary" onclick="stopScan()" style="display:none">
+                <svg class="icon" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg><span>Stop</span>
+              </button>
+            </div>
+          </section>
+          <section class="term">
+            <div class="term-head"><div class="term-dots"><span></span><span></span><span></span></div><span>deep recovery log</span><span id="rcLogCount">0 lines</span></div>
+            <div id="rcLog" class="term-body"><span class="ln-dim">Ready. Connect your phone via USB (USB debugging on), choose a scan mode and press Start Scan.</span></div>
+          </section>
+        </aside>
+      </div>
+
+      <section class="rc-results">
+        <div class="rc-head">
+          <div class="rc-title">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            <span>Scan Results</span>
+            <span id="rcScanInfo" class="rc-sub mono"></span>
+          </div>
+          <div class="rc-actions">
+            <div class="seg-ctrl">
+              <button type="button" id="vGrid" class="seg-btn active" onclick="setView('grid')">Grid</button>
+              <button type="button" id="vList" class="seg-btn" onclick="setView('list')">List</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="selectVisible()">Select visible</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="clearSelection()">Clear selection</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="recoverGood()">Recover all Excellent + Good</button>
+            <button type="button" id="rcRecoverBtn" class="btn btn-primary btn-sm" onclick="recoverSelected()" disabled><span>Recover selected (0)</span></button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="clearScan()">Discard scan</button>
+          </div>
+        </div>
+
+        <div class="rc-toolbar">
+          <input id="rcSearch" class="input" type="search" placeholder="Search name or path…" oninput="LIMIT=PAGE;render()">
+          <div class="rc-chips" id="rcChips"></div>
+          <select id="rcType" class="rc-select" onchange="LIMIT=PAGE;render()">
+            <option value="all">All types</option><option value="image">Pictures</option><option value="video">Videos</option><option value="audio">Audio</option><option value="document">Documents</option><option value="other">Other</option>
+          </select>
+          <select id="rcSource" class="rc-select" onchange="LIMIT=PAGE;render()"><option value="all">All sources</option></select>
+          <select id="rcSort" class="rc-select" onchange="render()">
+            <option value="state">Best condition first</option><option value="new">Newest first</option><option value="size">Largest first</option>
+          </select>
+        </div>
+        <div id="rcInfo" class="rc-info"></div>
+        <div id="rcResults"></div>
+        <div class="rc-more"><button type="button" id="rcMore" class="btn btn-secondary" style="display:none" onclick="LIMIT+=PAGE;render()">Show more</button></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="rcModal" class="modal" onclick="if(event.target===this)closePreview()">
+  <div class="rc-modal-box">
+    <div id="rcStage" class="rc-stage"></div>
+    <div class="rc-side">
+      <h3 id="rcPName"></h3>
+      <div id="rcPKv" class="rc-kv"></div>
+      <div style="display:flex;gap:8px;margin-top:auto;flex-wrap:wrap">
+        <button type="button" id="rcPRecover" class="btn btn-primary" onclick="recoverOne()">Recover</button>
+        <a id="rcPDl" class="btn btn-secondary" href="#">Download</a>
+        <button type="button" class="btn btn-ghost" onclick="closePreview()">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="pvToast" class="toast"></div>
+
+<script>
+""" + _UI_SCRIPT + """
+const PAGE = 120;
+const STATE_LABEL = {excellent:'Excellent', good:'Good', poor:'Poor', unrecoverable:'Unrecoverable'};
+const ICONS = {
+  image:'<svg class="icon" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>',
+  video:'<svg class="icon" viewBox="0 0 24 24"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg>',
+  audio:'<svg class="icon" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+  document:'<svg class="icon" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  other:'<svg class="icon" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/></svg>'
+};
+let SERIAL = '', RESULTS = [], SCAN_ID = '', VIEW = 'grid', FSTATE = 'all', LIMIT = PAGE;
+let SELECTED = new Set(), LAST_TOTAL = -1, WAS_ACTIVE = false, PREVIEW_ID = '';
+
+function escHtml(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function fmtSize(b){ if (!b) return '0 B'; if (b < 1024) return b + ' B'; if (b < 1048576) return (b/1024).toFixed(1) + ' KB'; if (b < 1073741824) return (b/1048576).toFixed(1) + ' MB'; return (b/1073741824).toFixed(2) + ' GB'; }
+function fmtDate(t){ if (!t) return '—'; const d = new Date(t * 1000); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0') + ' ' + String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0'); }
+
+function modeChanged(){
+  const deep = document.querySelector('input[name=rcMode]:checked').value === 'deep';
+  document.getElementById('rcRawBox').classList.toggle('off', !deep);
+  if (!deep) document.getElementById('rcRaw').checked = false;
+}
+
+async function refreshDevices(){
+  const area = document.getElementById('deviceArea');
+  const ver = document.getElementById('adbVer');
+  try {
+    const res = await fetch('/api/adb/devices');
+    const d = await res.json();
+    ver.innerText = d.adb_installed ? (d.adb_version || d.adb_path) : 'ADB missing';
+    if (!d.adb_installed) {
+      area.innerHTML = '<div class="dev-empty"><div><h4>ADB Not Installed</h4><p>' + escHtml(d.error || 'Install android-platform-tools to scan a phone.') + '</p></div></div>';
+      return;
+    }
+    const devs = d.devices || [];
+    if (!devs.length) {
+      SERIAL = '';
+      area.innerHTML = '<div class="dev-empty"><div class="dev-empty-icon">' + ICONS.other + '</div><div><h4>No USB Device Detected</h4><p>Plug your phone in with a data cable, enable USB debugging, tap Allow on the phone, then click <strong>Scan USB</strong>.</p></div></div>';
+      return;
+    }
+    if (!SERIAL || !devs.some(x => x.serial === SERIAL)) {
+      const auth = devs.find(x => x.state === 'device');
+      SERIAL = auth ? auth.serial : devs[0].serial;
+    }
+    area.innerHTML = '<div class="dev-list">' + devs.map(function(dev){
+      const ok = dev.state === 'device';
+      const sel = dev.serial === SERIAL;
+      return '<label class="dev-card ' + (sel ? 'selected' : '') + '" data-serial="' + escHtml(dev.serial) + '">' +
+        '<div class="dev-card-l"><input type="radio" class="dev-radio" name="rcDev" ' + (sel ? 'checked' : '') + '>' +
+        '<div class="dev-icon"><svg class="icon" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/></svg></div>' +
+        '<div><div class="dev-name">' + escHtml(dev.model || dev.device || 'Android Device') + '</div>' +
+        '<div class="dev-serial">Serial: ' + escHtml(dev.serial) + '</div></div></div>' +
+        '<span class="dev-badge ' + (ok ? 'ok' : 'warn') + '"><span class="dev-dot"></span>' + (ok ? 'Authorized' : escHtml(dev.state)) + '</span></label>';
+    }).join('') + '</div>';
+    area.querySelectorAll('.dev-card').forEach(function(el){
+      el.addEventListener('click', function(){ SERIAL = el.dataset.serial; refreshDevices(); });
+    });
+  } catch (err) {
+    area.innerHTML = '<div class="dev-empty"><div><h4>Connection Error</h4><p>' + escHtml(String(err)) + '</p></div></div>';
+  }
+}
+
+function formatLogLines(lines){
+  return lines.map(function(ln){
+    const s = escHtml(ln);
+    if (ln.includes('[OK]')) return '<div class="ln-ok">' + s + '</div>';
+    if (ln.includes('[ERR]')) return '<div class="ln-err">' + s + '</div>';
+    if (ln.includes('[WARN]')) return '<div class="ln-warn">' + s + '</div>';
+    if (ln.includes('[SKIP]')) return '<div class="ln-skip">' + s + '</div>';
+    if (ln.includes('═══')) return '<div class="ln-head">' + s + '</div>';
+    return '<div>' + s + '</div>';
+  }).join('');
+}
+
+async function startScan(){
+  const mode = document.querySelector('input[name=rcMode]:checked').value;
+  const raw = (mode === 'deep' && document.getElementById('rcRaw').checked) ? parseInt(document.getElementById('rcRawSize').value, 10) : 0;
+  SELECTED.clear();
+  const res = await fetch('/api/recover/scan', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({serial: SERIAL, mode: mode, raw_gb: raw})});
+  const d = await res.json();
+  showToast(d.message || (d.ok ? 'Scan started' : 'Failed to start'));
+  LAST_TOTAL = -1;
+  pollStatus();
+}
+
+async function stopScan(){
+  const res = await fetch('/api/recover/stop', {method:'POST'});
+  const d = await res.json();
+  showToast(d.message || 'Stopping…');
+  pollStatus();
+}
+
+async function pollStatus(){
+  try {
+    const s = await (await fetch('/api/recover/status')).json();
+    const c = s.counts || {};
+    document.getElementById('rcDot').style.display = s.active ? '' : 'none';
+    document.getElementById('rcStartBtn').disabled = !!s.active;
+    document.getElementById('rcStopBtn').style.display = s.active ? '' : 'none';
+    const badge = document.getElementById('rcBadge');
+    badge.className = 'run-badge ' + (s.status || 'idle');
+    badge.innerText = s.status || 'idle';
+    document.getElementById('rcPhase').innerText = s.active ? (s.phase || 'Scanning…') : (s.status === 'idle' ? 'Ready' : (s.phase || s.status));
+    const bar = document.getElementById('rcBar');
+    bar.classList.toggle('indeterminate', !!s.active);
+    document.getElementById('rcBarFill').style.width = s.active ? '40%' : (s.status === 'done' ? '100%' : '0%');
+    document.getElementById('rcCur').innerText = s.current_file || (s.active ? 'Scanning device storage…' : (s.status === 'done' ? ('Scan complete — ' + (c.total || 0) + ' result(s), ' + (s.pulled_mb || 0) + ' MB read') : 'Waiting to start scan…'));
+    document.getElementById('kExc').innerText = c.excellent || 0;
+    document.getElementById('kGood').innerText = c.good || 0;
+    document.getElementById('kPoor').innerText = c.poor || 0;
+    document.getElementById('kUnrec').innerText = c.unrecoverable || 0;
+    if (s.logs && s.logs.length) {
+      const box = document.getElementById('rcLog');
+      document.getElementById('rcLogCount').innerText = s.logs.length + ' lines';
+      box.innerHTML = formatLogLines(s.logs);
+      box.scrollTop = box.scrollHeight;
+    }
+    if ((c.total || 0) !== LAST_TOTAL || (WAS_ACTIVE && !s.active)) {
+      LAST_TOTAL = c.total || 0;
+      await loadResults();
+    }
+    WAS_ACTIVE = !!s.active;
+  } catch (e) {}
+}
+
+async function loadResults(){
+  try {
+    const d = await (await fetch('/api/recover/results')).json();
+    RESULTS = d.items || [];
+    SCAN_ID = d.scan_id || '';
+    const info = document.getElementById('rcScanInfo');
+    info.innerText = SCAN_ID ? (RESULTS.length + ' item(s) · ' + (d.mode || '') + ' scan' + (d.finished ? '' : ' (in progress)')) : '';
+    const sel = document.getElementById('rcSource');
+    const cur = sel.value;
+    const srcs = Array.from(new Set(RESULTS.map(i => i.source + '|' + i.source_label)));
+    sel.innerHTML = '<option value="all">All sources</option>' + srcs.map(function(x){ const p = x.split('|'); return '<option value="' + escHtml(p[0]) + '">' + escHtml(p[1]) + '</option>'; }).join('');
+    sel.value = srcs.some(x => x.split('|')[0] === cur) ? cur : 'all';
+    render();
+  } catch (e) {}
+}
+
+function baseFiltered(){
+  const q = document.getElementById('rcSearch').value.trim().toLowerCase();
+  const t = document.getElementById('rcType').value;
+  const s = document.getElementById('rcSource').value;
+  return RESULTS.filter(function(i){
+    if (t !== 'all' && i.type !== t) return false;
+    if (s !== 'all' && i.source !== s) return false;
+    if (q && (i.name + ' ' + i.orig_path).toLowerCase().indexOf(q) === -1) return false;
+    return true;
+  });
+}
+
+function visibleItems(){
+  const list = baseFiltered().filter(i => FSTATE === 'all' || i.state === FSTATE);
+  const sort = document.getElementById('rcSort').value;
+  list.sort(function(a, b){
+    if (sort === 'new') return (b.mtime || 0) - (a.mtime || 0);
+    if (sort === 'size') return (b.size || 0) - (a.size || 0);
+    return (b.score - a.score) || ((b.mtime || 0) - (a.mtime || 0));
+  });
+  return list;
+}
+
+function renderChips(base){
+  const cnt = {all: base.length, excellent: 0, good: 0, poor: 0, unrecoverable: 0};
+  base.forEach(i => { cnt[i.state] = (cnt[i.state] || 0) + 1; });
+  const defs = [['all','All'],['excellent','Excellent'],['good','Good'],['poor','Poor'],['unrecoverable','Unrecoverable']];
+  document.getElementById('rcChips').innerHTML = defs.map(function(d){
+    return '<span class="rc-chip ' + (FSTATE === d[0] ? 'active' : '') + '" data-state="' + d[0] + '">' +
+      (d[0] === 'all' ? '' : '<span class="st-dot st-' + d[0] + '"></span>') + d[1] + ' <span class="n">' + cnt[d[0]] + '</span></span>';
+  }).join('');
+}
+
+function stBadge(i){ return '<span class="st-dot st-' + i.state + '"></span>' + STATE_LABEL[i.state]; }
+
+function cardHtml(i){
+  const dis = i.metadata_only || i.recovered;
+  const thumb = (i.type === 'image' && i.staged) ? '<img loading="lazy" alt="" src="/api/recover/file/' + i.id + '?thumb=1" onerror="this.style.display=\\'none\\'">' : '';
+  return '<div class="rc-card ' + (SELECTED.has(i.id) ? 'sel' : '') + (i.recovered ? ' done' : '') + '" data-id="' + i.id + '">' +
+    '<input type="checkbox" class="rc-chk" data-id="' + i.id + '" ' + (SELECTED.has(i.id) ? 'checked' : '') + ' ' + (dis ? 'disabled' : '') + '>' +
+    '<span class="rc-stbadge">' + stBadge(i) + '</span>' +
+    '<div class="rc-thumb" data-open="' + i.id + '">' + (ICONS[i.type] || ICONS.other) + thumb + '</div>' +
+    '<div class="rc-body"><div class="rc-name" title="' + escHtml(i.name) + '">' + escHtml(i.name) + '</div>' +
+    '<div class="rc-meta">' + fmtSize(i.size) + ' · ' + fmtDate(i.mtime) + '</div>' +
+    '<span class="rc-src-tag">' + escHtml(i.source_label) + '</span>' +
+    (i.recovered ? '<span class="rc-ok">✓ Recovered</span>' : (i.in_vault ? '<span class="rc-ok">In vault</span>' : '')) + '</div></div>';
+}
+
+function rowHtml(i){
+  const dis = i.metadata_only || i.recovered;
+  return '<tr data-id="' + i.id + '"><td><input type="checkbox" class="rc-chk-row" data-id="' + i.id + '" ' + (SELECTED.has(i.id) ? 'checked' : '') + ' ' + (dis ? 'disabled' : '') + '></td>' +
+    '<td>' + stBadge(i) + '</td><td class="name-cell"><a href="#" data-open="' + i.id + '">' + escHtml(i.name) + '</a>' + (i.recovered ? ' <span class="rc-ok">✓</span>' : '') + '</td>' +
+    '<td class="path-cell" title="' + escHtml(i.orig_path) + '">' + escHtml(i.orig_path) + '</td><td>' + fmtSize(i.size) + '</td><td>' + fmtDate(i.mtime) + '</td><td>' + escHtml(i.source_label) + '</td></tr>';
+}
+
+function render(){
+  const base = baseFiltered();
+  renderChips(base);
+  const list = visibleItems();
+  const shown = list.slice(0, LIMIT);
+  const box = document.getElementById('rcResults');
+  if (!RESULTS.length) {
+    box.innerHTML = '<div class="rc-empty">No scan results yet. Connect a phone and press <strong>Start Scan</strong>.</div>';
+  } else if (!list.length) {
+    box.innerHTML = '<div class="rc-empty">No results match the current filters.</div>';
+  } else if (VIEW === 'grid') {
+    box.innerHTML = '<div class="rc-grid">' + shown.map(cardHtml).join('') + '</div>';
+  } else {
+    box.innerHTML = '<div class="rc-table-wrap"><table class="data-table"><thead><tr><th></th><th>State</th><th>Name</th><th>Original path</th><th>Size</th><th>Modified</th><th>Source</th></tr></thead><tbody>' + shown.map(rowHtml).join('') + '</tbody></table></div>';
+  }
+  document.getElementById('rcMore').style.display = list.length > shown.length ? '' : 'none';
+  document.getElementById('rcInfo').innerText = RESULTS.length ? ('Showing ' + shown.length + ' of ' + list.length + ' matching result(s). Green = intact, blue = valid, orange = partly damaged, red = data gone.') : '';
+  updateSelUi();
+}
+
+function updateSelUi(){
+  const btn = document.getElementById('rcRecoverBtn');
+  btn.disabled = SELECTED.size === 0;
+  btn.firstElementChild.innerText = 'Recover selected (' + SELECTED.size + ')';
+}
+
+function toggleSel(id, on){
+  if (on) SELECTED.add(id); else SELECTED.delete(id);
+  const card = document.querySelector('.rc-card[data-id="' + id + '"]');
+  if (card) card.classList.toggle('sel', on);
+  updateSelUi();
+}
+
+function selectVisible(){
+  visibleItems().slice(0, LIMIT).forEach(i => { if (!i.metadata_only && !i.recovered) SELECTED.add(i.id); });
+  render();
+}
+function clearSelection(){ SELECTED.clear(); render(); }
+function setView(v){
+  VIEW = v;
+  document.getElementById('vGrid').classList.toggle('active', v === 'grid');
+  document.getElementById('vList').classList.toggle('active', v === 'list');
+  render();
+}
+
+async function saveIds(ids){
+  if (!ids.length) { showToast('Nothing to recover.'); return; }
+  const res = await fetch('/api/recover/save', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids: ids})});
+  const d = await res.json();
+  if (!d.ok) { showToast(d.error || 'Recovery failed'); return; }
+  ids.forEach(id => SELECTED.delete(id));
+  showToast('Recovered ' + d.recovered.length + ' · already in vault ' + d.skipped.length + ' · failed ' + d.failed.length);
+  await loadResults();
+}
+function recoverSelected(){ saveIds(Array.from(SELECTED)); }
+function recoverGood(){ saveIds(RESULTS.filter(i => !i.metadata_only && !i.recovered && i.score >= 3).map(i => i.id)); }
+function recoverOne(){ if (PREVIEW_ID) { saveIds([PREVIEW_ID]); closePreview(); } }
+
+async function clearScan(){
+  if (!confirm('Discard the current scan results and all staged files? Files already recovered into the vault are kept.')) return;
+  const d = await (await fetch('/api/recover/clear', {method:'POST'})).json();
+  showToast(d.message || 'Cleared');
+  SELECTED.clear(); LAST_TOTAL = -1;
+  await loadResults(); pollStatus();
+}
+
+function openPreview(id){
+  const i = RESULTS.find(x => x.id === id);
+  if (!i) return;
+  PREVIEW_ID = id;
+  const url = '/api/recover/file/' + id;
+  let stage;
+  if (i.metadata_only) stage = '<div style="color:#a1a1aa;font-size:.84rem;padding:30px;text-align:center">No file content left to preview.<br>Only the deleted file\\'s index record exists.</div>';
+  else if (i.type === 'image') stage = '<img alt="" src="' + url + '">';
+  else if (i.type === 'video') stage = '<video controls preload="metadata" src="' + url + '"></video>';
+  else if (i.type === 'audio') stage = '<audio controls src="' + url + '"></audio>';
+  else stage = '<div style="color:#a1a1aa;padding:30px">' + (ICONS[i.type] || ICONS.other) + '</div>';
+  document.getElementById('rcStage').innerHTML = stage;
+  document.getElementById('rcPName').innerText = i.name;
+  document.getElementById('rcPKv').innerHTML =
+    '<b>Condition</b><span>' + stBadge(i) + '</span><b>Details</b><span>' + escHtml(i.note || '—') + '</span>' +
+    '<b>Original path</b><span class="mono">' + escHtml(i.orig_path) + '</span><b>Size · modified</b><span>' + fmtSize(i.size) + ' · ' + fmtDate(i.mtime) + '</span>' +
+    '<b>Found in</b><span>' + escHtml(i.source_label) + '</span>' + (i.sha256 ? '<b>SHA-256</b><span class="mono">' + i.sha256.slice(0, 32) + '…</span>' : '');
+  const rb = document.getElementById('rcPRecover');
+  rb.style.display = (i.metadata_only || i.recovered) ? 'none' : '';
+  const dl = document.getElementById('rcPDl');
+  dl.style.display = i.metadata_only ? 'none' : '';
+  dl.href = url + '?dl=1';
+  document.getElementById('rcModal').classList.add('open');
+}
+function closePreview(){
+  document.getElementById('rcModal').classList.remove('open');
+  document.getElementById('rcStage').innerHTML = '';
+  PREVIEW_ID = '';
+}
+
+document.getElementById('rcChips').addEventListener('click', function(e){
+  const c = e.target.closest('.rc-chip');
+  if (!c) return;
+  FSTATE = c.dataset.state; LIMIT = PAGE; render();
+});
+document.getElementById('rcResults').addEventListener('click', function(e){
+  const chk = e.target.closest('.rc-chk, .rc-chk-row');
+  if (chk) { toggleSel(chk.dataset.id, chk.checked); return; }
+  const open = e.target.closest('[data-open]');
+  if (open) { e.preventDefault(); openPreview(open.dataset.open); }
+});
+
+modeChanged();
+refreshDevices();
+loadResults();
+pollStatus();
+setInterval(pollStatus, 1500);
+</script>
+</body>
+</html>"""
+
+
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

@@ -1,0 +1,39 @@
+{"timestamp": "2026-12-24T06:14:07.128623Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "login", "detail": "Signed in to vault"}
+{"timestamp": "2026-12-24T06:27:10.526148Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "contacts/contacts_20261224_115710.json (463 records)"}
+{"timestamp": "2026-12-24T06:27:10.912651Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_file", "detail": "contacts/20261224_115710_ef9673f4_contacts_backup.vcf (46 KB)"}
+{"timestamp": "2026-12-24T06:27:14.363290Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "sms/sms_20261224_115714.json (726 records)"}
+{"timestamp": "2026-12-24T06:27:15.654168Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "call_logs/call_logs_20261224_115715.json (921 records)"}
+{"timestamp": "2026-12-24T06:27:44.774217Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "login", "detail": "Signed in to vault"}
+{"timestamp": "2026-12-24T06:29:28.660797Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_start", "detail": "device=2B011FDH3006KE cats=SCREENSHOTS"}
+{"timestamp": "2026-12-24T06:29:29.843801Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_finish", "detail": "done saved=28 skipped=0 failed=0"}
+{"timestamp": "2026-12-24T06:31:25.368008Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_restore_start", "detail": "device=2B011FDH3006KE cats=SCREENSHOTS"}
+{"timestamp": "2026-12-24T06:31:26.661927Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_restore_finish", "detail": "done restored=28 skipped=0 failed=0"}
+{"timestamp": "2026-12-24T06:31:41.439003Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
+{"timestamp": "2026-12-24T09:40:53.738220Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "contacts/contacts_20261224_151053.json (463 records)"}
+{"timestamp": "2026-12-24T09:40:54.456283Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_file", "detail": "contacts/20261224_151054_eaf104ce_contacts_backup.vcf (46 KB)"}
+{"timestamp": "2026-12-24T09:40:58.219200Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "sms/sms_20261224_151058.json (728 records)"}
+{"timestamp": "2026-12-24T09:41:00.326316Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "upload_json", "detail": "call_logs/call_logs_20261224_151100.json (931 records)"}
+{"timestamp": "2026-12-24T09:43:35.346490Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_start", "detail": "device=2B011FDH3006KE cats=SCREENSHOTS"}
+{"timestamp": "2026-12-24T09:43:36.714983Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_finish", "detail": "done saved=23 skipped=0 failed=0"}
+{"timestamp": "2026-12-24T09:43:46.448712Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
+{"timestamp": "2026-12-25T16:56:11.842427Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "login", "detail": "Signed in to vault"}
+{"timestamp": "2026-12-25T17:19:25.600872Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "recover_scan_start", "detail": "device=2B011FDH3006KE mode=deep"}
+{"timestamp": "2026-12-25T17:20:38.905196Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "recover_scan_done", "detail": "1702 results (1442 excellent)"}
+{"timestamp": "2026-12-25T17:56:24.879266Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
+{"timestamp": "2026-12-25T18:16:18.702022Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "integrity_verify", "detail": "[default] intact=0 tampered=0 missing=0"}
+{"timestamp": "2026-12-25T18:16:20.127738Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "integrity_verify", "detail": "[default] intact=0 tampered=0 missing=0"}
+{"timestamp": "2026-12-25T18:18:35.813687Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "device_register", "detail": "Registered device rf3"}
+{"timestamp": "2026-12-25T18:18:51.375344Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
+{"timestamp": "2026-12-25T18:43:46.488866Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_start", "detail": "device=2B011FDH3006KE cats=DEVICE_INFO,APPS,CONTACTS,SMS,CALL_LOGS,ALARMS_CLOCK,DCIM,SCREENSHOTS,PICTURES,WALLPAPERS,VIDEOS,AUDIO,RINGTONES,WHATSAPP,TELEGRAM,DOWNLOADS,DOCUMENTS,ARCHIVES,EBOOKS,APKS,RECOVERY,ACTIVITY_LOGS"}
+{"timestamp": "2026-12-25T18:43:47.655754Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "device_info/device_info_20261226_001347.json (1 records)"}
+{"timestamp": "2026-12-25T18:43:47.733680Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "apps/apps_20261226_001347.json (316 records)"}
+{"timestamp": "2026-12-25T18:43:49.108392Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "contacts/contacts_20261226_001349.json (483 records)"}
+{"timestamp": "2026-12-25T18:43:50.262209Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "sms/sms_20261226_001350.json (739 records)"}
+{"timestamp": "2026-12-25T18:43:51.391055Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "call_logs/call_logs_20261226_001351.json (958 records)"}
+{"timestamp": "2026-12-25T18:43:51.832750Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "alarms_clock/alarms_clock_20261226_001351.json (1 records)"}
+{"timestamp": "2026-12-25T18:46:13.377973Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "integrity_verify", "detail": "[default] intact=959 tampered=0 missing=0"}
+{"timestamp": "2026-12-25T18:48:10.432813Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "activity_logs/app_usage_events_20261226_001810.json (7020 records)"}
+{"timestamp": "2026-12-25T18:48:10.434235Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_json", "detail": "activity_logs/activity_logs_20261226_001810.json (1 records)"}
+{"timestamp": "2026-12-25T18:48:10.434572Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "adb_finish", "detail": "done saved=1173 skipped=430 failed=0"}
+{"timestamp": "2026-12-25T18:49:16.860478Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "integrity_verify", "detail": "[default] intact=1173 tampered=0 missing=0"}
+{"timestamp": "2026-12-26T04:13:02.714740Z", "user_id": "u_1183a6205573", "username": "darshakkanani", "action": "delete_all", "detail": "Purged all user vault data"}
