@@ -74,6 +74,7 @@ import adb_backup
 import adb_restore
 import forensics
 import adb_recover
+import db
 
 from flask import (
     Flask, Response, request, jsonify, g, session,
@@ -207,7 +208,29 @@ else:
 USERS_FILE = _BASE_DIR / "users.json"
 _USERS_LOCK = threading.Lock()
 
+# Initialize persistent database (PostgreSQL when DATABASE_URL is set, else SQLite)
+db.init_db(BACKUP_DIR, users_file=USERS_FILE)
+
+def _root_identity(root: Path) -> tuple[str, str]:
+    """Derive (user_id, device_id) from a user or device vault Path."""
+    try:
+        resolved = root.resolve()
+        users_base = (BACKUP_DIR / "users").resolve()
+        rel = resolved.relative_to(users_base)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "devices":
+            return parts[0], parts[2]
+        if len(parts) >= 1:
+            return parts[0], "default"
+    except Exception:
+        pass
+    return "global", "default"
+
 def _load_users() -> dict:
+    try:
+        return db.load_users()
+    except Exception as exc:
+        log.warning("DB load_users failed, falling back to users.json: %s", exc)
     with _USERS_LOCK:
         if not USERS_FILE.exists():
             return {}
@@ -218,18 +241,31 @@ def _load_users() -> dict:
             return {}
 
 def _save_users(users: dict) -> None:
+    try:
+        db.save_all_users(users)
+    except Exception as exc:
+        log.warning("DB save_all_users failed: %s", exc)
     with _USERS_LOCK:
-        tmp = USERS_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(users, indent=2), encoding="utf-8")
         try:
-            os.chmod(str(tmp), 0o600)
-        except OSError:
-            pass
-        os.replace(str(tmp), str(USERS_FILE))
+            tmp = USERS_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(users, indent=2), encoding="utf-8")
+            try:
+                os.chmod(str(tmp), 0o600)
+            except OSError:
+                pass
+            os.replace(str(tmp), str(USERS_FILE))
+        except Exception as exc:
+            log.warning("Mirror to users.json failed: %s", exc)
 
 def _find_user_by_token(token: str):
     if not token:
         return None
+    try:
+        found = db.find_user_by_token(token)
+        if found:
+            return found
+    except Exception as exc:
+        log.warning("DB find_user_by_token failed, falling back: %s", exc)
     for username, info in _load_users().items():
         bt = info.get("backup_token", "")
         if bt and hmac.compare_digest(token, bt):
@@ -271,9 +307,21 @@ def _append_activity_for(root: Path, user_id: str, username: str, action: str, d
     if g_act.resolve() != act_path.resolve():
         with open(g_act, "a", encoding="utf-8") as gfh:
             gfh.write(line)
+    try:
+        db.append_activity(user_id, username, action, detail)
+    except Exception as exc:
+        log.warning("DB append_activity failed: %s", exc)
     log.info("[%s] EVENT %-18s %s", username, action, detail)
 
 def _load_activity_for(root: Path, limit: int = 25) -> list[dict]:
+    user_id, _ = _root_identity(root)
+    if user_id != "global":
+        try:
+            db_rows = db.load_activity(user_id, limit=limit)
+            if db_rows:
+                return db_rows
+        except Exception as exc:
+            log.warning("DB load_activity failed: %s", exc)
     act_path = root / "reports" / "activity.jsonl"
     if not act_path.exists():
         return []
@@ -331,6 +379,11 @@ def _append_manifest_for(root: Path, sha256: str, path: str) -> None:
         g_path = f"{rel_user}/{path}" if rel_user else path
         with open(g_manifest, "a", encoding="utf-8") as gfh:
             gfh.write(f"{sha256}  {g_path}\n")
+    try:
+        uid, did = _root_identity(root)
+        db.append_manifest(uid, did, sha256, path)
+    except Exception as exc:
+        log.warning("DB append_manifest failed: %s", exc)
 
 _CSV_FIELDS = ["timestamp", "original_name", "saved_name",
                "category", "size_bytes", "orig_size", "sha256", "client_mtime", "orig_path"]
@@ -398,6 +451,10 @@ def _refresh_global_report() -> dict:
     g_json = BACKUP_DIR / "reports" / "acquisition_report.json"
     g_json.parent.mkdir(parents=True, exist_ok=True)
     g_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    try:
+        db.save_acquisition_report("global", summary)
+    except Exception as exc:
+        log.warning("DB save_acquisition_report failed: %s", exc)
     return summary
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -511,6 +568,10 @@ def upload():
             )
             device_id = prof["device_id"]
             target_root = forensics.resolve_device_root(g.backup_root, device_id)
+            try:
+                db.upsert_device(g.user["user_id"], prof)
+            except Exception as exc:
+                log.warning("DB upsert_device failed: %s", exc)
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
 
@@ -565,6 +626,28 @@ def upload():
         mtime=request.form.get("mtime", ""),
         device_id=device_id,
     )
+    try:
+        orig_sz = int(request.form.get("orig_size", str(size_bytes)) or size_bytes)
+    except ValueError:
+        orig_sz = size_bytes
+    try:
+        db.record_backup_file(
+            user_id=g.user["user_id"],
+            device_id=device_id,
+            category=subdir,
+            original_name=safe_name,
+            stored_name=stored_name,
+            stored_rel=f"{subdir}/{stored_name}",
+            orig_path=request.form.get("orig_path", ""),
+            size_bytes=size_bytes,
+            orig_size=orig_sz,
+            sha256=server_sha,
+            version=version,
+            client_mtime=request.form.get("mtime", ""),
+            file_path=dest_path,
+        )
+    except Exception as exc:
+        log.warning("DB record_backup_file failed: %s", exc)
     _append_activity_for(
         g.backup_root,
         g.user["user_id"],
@@ -692,6 +775,20 @@ def upload_json():
 
     sha = hashlib.sha256(dest.read_bytes()).hexdigest()
     _append_manifest_for(g.backup_root, sha, f"{subdir}/{fname}")
+    try:
+        db.record_json_backup(
+            user_id=g.user["user_id"],
+            device_id=(body.get("device_id") or request.headers.get("X-Device-Id") or "default").strip() or "default",
+            category=category,
+            subdir=subdir,
+            filename=fname,
+            device_label=body.get("device", "unknown"),
+            sha256=sha,
+            data=data,
+            payload=payload,
+        )
+    except Exception as exc:
+        log.warning("DB record_json_backup failed: %s", exc)
 
     count = payload["count"]
     _append_activity_for(
@@ -847,6 +944,10 @@ def delete_all_backups():
             else:
                 child.unlink(missing_ok=True)
     (g.backup_root / "reports").mkdir(parents=True, exist_ok=True)
+    try:
+        db.delete_user_data(g.user["user_id"])
+    except Exception as exc:
+        log.warning("DB delete_user_data failed: %s", exc)
     _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "delete_all", "Purged all user vault data")
     _refresh_global_report()
     log.info("[%s] Deleted all backed-up data.", g.user["username"])
@@ -859,7 +960,12 @@ def delete_all_backups():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "max_file_mb": MAX_FILE_MB}), 200
+    db_info = db.db_status()
+    return jsonify({
+        "status": "ok" if db_info.get("ok", True) else "degraded",
+        "max_file_mb": MAX_FILE_MB,
+        "database": {"engine": db_info.get("engine"), "ok": db_info.get("ok", False)},
+    }), 200
 
 
 def _collect_groups(root: Path) -> dict:
@@ -950,6 +1056,36 @@ def api_activity():
         "user_id": g.user["user_id"],
         "username": g.user["username"],
         "activity": _load_activity_for(g.backup_root, limit=50),
+    }), 200
+
+
+@app.route("/api/db/status", methods=["GET"])
+@require_login
+def api_db_status():
+    """Return database engine and per-table record counts for the signed-in user."""
+    return jsonify(db.db_status(user_id=g.user["user_id"])), 200
+
+
+@app.route("/api/db/records", methods=["GET"])
+@require_login
+def api_db_records():
+    """Query structured backup records from the database (files, json, contacts, messages, call_logs)."""
+    rec_type = request.args.get("type", "files").strip().lower()
+    if rec_type not in ("files", "json", "contacts", "messages", "call_logs"):
+        return jsonify({"ok": False, "error": "Invalid type. Use files|json|contacts|messages|call_logs"}), 400
+    category = request.args.get("category", "").strip()
+    q = request.args.get("q", "").strip()
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except ValueError:
+        limit = 100
+    rows = db.query_records(g.user["user_id"], record_type=rec_type, category=category, q=q, limit=limit)
+    return jsonify({
+        "ok": True,
+        "engine": db.get_engine(),
+        "type": rec_type,
+        "count": len(rows),
+        "records": rows,
     }), 200
 
 
@@ -1048,6 +1184,18 @@ def preview_json(file_id):
     except ValueError:
         abort(403)
     if not candidate.exists() or not candidate.is_file():
+        payload = db.get_json_backup_payload(g.user["user_id"], file_id)
+        if payload is not None:
+            return jsonify(payload)
+        blob_row = db.get_backup_file_blob(g.user["user_id"], file_id)
+        if blob_row and blob_row.get("content_blob") is not None:
+            raw = blob_row["content_blob"]
+            if Path(file_id).suffix.lower() == ".json":
+                try:
+                    return jsonify(json.loads(raw.decode("utf-8")))
+                except Exception as exc:
+                    return jsonify({"error": f"Failed to parse JSON: {exc}"}), 500
+            return jsonify({"text": raw.decode("utf-8", errors="replace")[:50000]})
         abort(404)
     ext = candidate.suffix.lower()
     if ext == ".json":
@@ -1074,6 +1222,16 @@ def download_file(file_id):
                 found = p
                 break
         if not found:
+            blob_row = db.get_backup_file_blob(g.user["user_id"], file_id)
+            if blob_row and blob_row.get("content_blob") is not None:
+                fname = blob_row["stored_name"] or Path(file_id).name
+                inline = bool(request.args.get("inline")) and Path(fname).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+                return send_file(
+                    io.BytesIO(blob_row["content_blob"]),
+                    mimetype=blob_row.get("mime_type") or "application/octet-stream",
+                    as_attachment=not inline,
+                    download_name=fname,
+                )
             abort(404)
         candidate = found
     try:
@@ -1887,6 +2045,10 @@ def api_update_checkpoint():
         failed_items=body.get("failed_items"),
         skipped_items=body.get("skipped_items"),
     )
+    try:
+        db.upsert_checkpoint(g.user["user_id"], did, cp)
+    except Exception as exc:
+        log.warning("DB upsert_checkpoint failed: %s", exc)
     return jsonify({"ok": True, "checkpoint": cp}), 200
 
 
@@ -1969,6 +2131,10 @@ def api_register_device():
             serial=body.get("serial", ""),
         )
         _append_activity_for(g.backup_root, g.user["user_id"], g.user["username"], "device_register", f"Registered device {prof['device_id']}")
+        try:
+            db.upsert_device(g.user["user_id"], prof)
+        except Exception as exc:
+            log.warning("DB upsert_device failed: %s", exc)
         return jsonify({"ok": True, "device": prof}), 200
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
@@ -1982,6 +2148,10 @@ def api_delete_device(device_id):
         ok = forensics.delete_device_profile(g.backup_root, device_id, delete_data=delete_data)
         if not ok:
             return jsonify({"ok": False, "error": "Device profile not found"}), 404
+        try:
+            db.delete_device(g.user["user_id"], device_id)
+        except Exception as exc:
+            log.warning("DB delete_device failed: %s", exc)
         return jsonify({"ok": True}), 200
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
